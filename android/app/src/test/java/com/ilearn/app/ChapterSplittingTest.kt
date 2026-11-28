@@ -240,7 +240,6 @@ class ChapterSplittingTest {
             val start = i * 30_000L
             com.ilearn.app.tutor.SourcePassage(
                 id = "c$i",
-                label = "cue",
                 text = "Topic segment number $i covering neural architectures and agent tooling.",
                 startMs = start,
                 endMs = start + 25_000L
@@ -258,10 +257,10 @@ class ChapterSplittingTest {
 
     @Test fun parsesAiChaptersJsonSnapsToTranscriptCuesAndFiltersMicroChapters() {
         val passages = listOf(
-            com.ilearn.app.tutor.SourcePassage("1", "c", "Intro", startMs = 0L, endMs = 5_000L),
-            com.ilearn.app.tutor.SourcePassage("2", "c", "Memory systems", startMs = 435_000L, endMs = 445_000L),
-            com.ilearn.app.tutor.SourcePassage("3", "c", "Short aside", startMs = 450_000L, endMs = 460_000L),
-            com.ilearn.app.tutor.SourcePassage("4", "c", "Tool execution", startMs = 1_210_000L, endMs = 1_220_000L)
+            com.ilearn.app.tutor.SourcePassage("1", "Intro", startMs = 0L, endMs = 5_000L),
+            com.ilearn.app.tutor.SourcePassage("2", "Memory systems", startMs = 435_000L, endMs = 445_000L),
+            com.ilearn.app.tutor.SourcePassage("3", "Short aside", startMs = 450_000L, endMs = 460_000L),
+            com.ilearn.app.tutor.SourcePassage("4", "Tool execution", startMs = 1_210_000L, endMs = 1_220_000L)
         )
         val rawAiJson = """
             ```json
