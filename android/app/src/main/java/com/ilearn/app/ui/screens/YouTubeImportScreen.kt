@@ -168,13 +168,16 @@ fun YouTubeImportScreen(
                         val loadedPreview = YouTubeMetadataClient(context).preview(
                             url = url,
                             apiKey = apiKey,
-                            preferPlaylistWhenBothPresent = preferPlaylist
+                            preferPlaylistWhenBothPresent = preferPlaylist,
+                            onProgress = { msg -> statusMessage = msg }
                         )
                         preview = loadedPreview
                         splitIntoChapters = loadedPreview.detectedChaptersCount >= 2
                         showManualChapters = loadedPreview.isSingleVideo && loadedPreview.detectedChaptersCount == 0
                         statusMessage = when {
                             loadedPreview.lessons.isEmpty() -> "لم يُعثر على دروس متاحة"
+                            !loadedPreview.isSingleVideo && loadedPreview.splitPlaylistVideosCount > 0 ->
+                                "تم تقسيم ${loadedPreview.splitPlaylistVideosCount} دروس إلى ${loadedPreview.detectedChaptersCount} فصلاً — راجِعها قبل الإضافة"
                             loadedPreview.detectedChaptersCount >= 2 ->
                                 "تم اكتشاف ${loadedPreview.detectedChaptersCount} فصلاً داخل الفيديو — راجِعها قبل الإضافة"
                             loadedPreview.isSingleVideo ->
@@ -421,6 +424,12 @@ fun YouTubeImportScreen(
                 } else {
                     result.detectedChaptersCount
                 }
+                val hasPlaylistChapterSplit = !result.isSingleVideo &&
+                    result.splitPlaylistVideosCount > 0 &&
+                    result.unexpandedPlaylistLessons != null
+                val hasSingleVideoChapterSplit = result.isSingleVideo &&
+                    effectiveChaptersCount >= 2 &&
+                    result.unsplitFallbackLesson != null
                 val baseLessons = remember(result, splitIntoChapters, manualChapterLessons) {
                     when {
                         result.isSingleVideo && manualChapterLessons.size >= 2 ->
@@ -429,19 +438,18 @@ fun YouTubeImportScreen(
                             } else {
                                 listOf(result.unsplitFallbackLesson)
                             }
-                        result.detectedChaptersCount >= 2 && !splitIntoChapters && result.unsplitFallbackLesson != null ->
+                        result.isSingleVideo && result.detectedChaptersCount >= 2 && !splitIntoChapters && result.unsplitFallbackLesson != null ->
                             listOf(result.unsplitFallbackLesson)
+                        hasPlaylistChapterSplit && !splitIntoChapters ->
+                            result.unexpandedPlaylistLessons!!
                         else -> result.lessons
                     }
                 }
                 val shownLessons = remember(baseLessons, reverseOrder) {
-                    if (!reverseOrder || baseLessons.size < 2) {
-                        baseLessons
-                    } else {
-                        baseLessons.reversed().mapIndexed { index, lesson ->
-                            lesson.copy(orderIndex = index + 1)
-                        }
-                    }
+                    YouTubeChapterParser.orderLessonsPreservingChapters(
+                        lessons = baseLessons,
+                        reverseGroups = reverseOrder
+                    )
                 }
                 ElevatedCard(
                     shape = RoundedCornerShape(20.dp),
@@ -574,7 +582,7 @@ fun YouTubeImportScreen(
                             }
                         }
 
-                        if (effectiveChaptersCount >= 2 && result.unsplitFallbackLesson != null) {
+                        if (hasSingleVideoChapterSplit || hasPlaylistChapterSplit) {
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                 shape = RoundedCornerShape(12.dp),
@@ -589,15 +597,20 @@ fun YouTubeImportScreen(
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "تقسيم الفيديو حسب الفصول",
+                                            text = if (hasPlaylistChapterSplit) "تقسيم دروس القائمة حسب الفصول" else "تقسيم الفيديو حسب الفصول",
                                             style = MaterialTheme.typography.labelLarge,
                                             fontWeight = FontWeight.SemiBold
                                         )
                                         Text(
-                                            text = if (splitIntoChapters) {
-                                                "سيُضاف كـ $effectiveChaptersCount درساً مستقلاً"
-                                            } else {
-                                                "سيُضاف كدرس واحد كامل"
+                                            text = when {
+                                                hasPlaylistChapterSplit && splitIntoChapters ->
+                                                    "سيُقسّم ${result.splitPlaylistVideosCount} دروس إلى ${result.detectedChaptersCount} فصلاً (الإجمالي ${result.lessons.size} درساً)"
+                                                hasPlaylistChapterSplit ->
+                                                    "سيُضاف كـ ${result.unexpandedPlaylistLessons?.size ?: result.lessons.size} درساً بدون تقسيم"
+                                                splitIntoChapters ->
+                                                    "سيُضاف كـ $effectiveChaptersCount درساً مستقلاً"
+                                                else ->
+                                                    "سيُضاف كدرس واحد كامل"
                                             },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -612,6 +625,9 @@ fun YouTubeImportScreen(
                         }
 
                         if (baseLessons.size >= 2) {
+                            val groupCount = remember(baseLessons) {
+                                baseLessons.map { it.id.substringBefore(":ch_") }.distinct().size
+                            }
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                 shape = RoundedCornerShape(12.dp),
@@ -637,9 +653,9 @@ fun YouTubeImportScreen(
                                         )
                                         Text(
                                             text = if (reverseOrder) {
-                                                "الترتيب معكوس (${baseLessons.size} ← 1)"
+                                                "الترتيب معكوس ($groupCount ← 1)"
                                             } else {
-                                                "الترتيب الأصلي من يوتيوب (1 ← ${baseLessons.size})"
+                                                "الترتيب الأصلي من يوتيوب (1 ← $groupCount)"
                                             },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant

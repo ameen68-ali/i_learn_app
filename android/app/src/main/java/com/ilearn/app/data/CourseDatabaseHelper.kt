@@ -292,14 +292,21 @@ class CourseDatabaseHelper(context: Context, databaseName: String = DATABASE_NAM
                     upsert(db, TABLE_LESSONS, lessonValues)
                 }
             }
-            if (course.sourceType == SourceType.YOUTUBE && course.remoteId?.startsWith("video_") == true && lessons.isNotEmpty()) {
+            if (course.sourceType == SourceType.YOUTUBE && lessons.isNotEmpty()) {
                 val keepIds = lessons.map { it.id }.toSet()
-                val placeholders = keepIds.joinToString(",") { "?" }
-                val args = arrayOf(course.id) + keepIds.toTypedArray()
-                db.execSQL(
-                    "DELETE FROM $TABLE_LESSONS WHERE $COL_COURSE_ID = ? AND $COL_ID NOT IN ($placeholders) AND COALESCE($COL_VIDEO_PATH, '') = '' AND NOT EXISTS (SELECT 1 FROM $TABLE_NOTES n WHERE n.$COL_LESSON_ID = $TABLE_LESSONS.$COL_ID)",
-                    args
-                )
+                val staleIds = mutableListOf<String>()
+                db.rawQuery(
+                    "SELECT $COL_ID FROM $TABLE_LESSONS WHERE $COL_COURSE_ID = ? AND COALESCE($COL_VIDEO_PATH, '') = '' AND NOT EXISTS (SELECT 1 FROM $TABLE_NOTES n WHERE n.$COL_LESSON_ID = $TABLE_LESSONS.$COL_ID)",
+                    arrayOf(course.id)
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val candidateId = cursor.getString(0)
+                        if (candidateId !in keepIds) staleIds.add(candidateId)
+                    }
+                }
+                for (staleId in staleIds) {
+                    db.delete(TABLE_LESSONS, "$COL_ID = ?", arrayOf(staleId))
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -1058,22 +1065,18 @@ class CourseDatabaseHelper(context: Context, databaseName: String = DATABASE_NAM
     }
 
     suspend fun reverseCourseLessonOrder(courseId: String) = withContext(Dispatchers.IO) {
+        val existing = getLessonsForCourse(courseId)
+        if (existing.size < 2) return@withContext
+        val reordered = com.ilearn.app.youtube.YouTubeChapterParser.orderLessonsPreservingChapters(
+            lessons = existing,
+            reverseGroups = true
+        )
         val db = writableDatabase
-        val lessonIds = mutableListOf<String>()
-        db.rawQuery(
-            "SELECT $COL_ID FROM $TABLE_LESSONS WHERE $COL_COURSE_ID = ? ORDER BY $COL_ORDER_INDEX ASC",
-            arrayOf(courseId)
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                lessonIds.add(cursor.getString(0))
-            }
-        }
-        if (lessonIds.size < 2) return@withContext
         db.beginTransaction()
         try {
-            lessonIds.reversed().forEachIndexed { idx, id ->
-                val values = ContentValues().apply { put(COL_ORDER_INDEX, idx + 1) }
-                db.update(TABLE_LESSONS, values, "$COL_ID = ?", arrayOf(id))
+            for (lesson in reordered) {
+                val values = ContentValues().apply { put(COL_ORDER_INDEX, lesson.orderIndex) }
+                db.update(TABLE_LESSONS, values, "$COL_ID = ?", arrayOf(lesson.id))
             }
             db.setTransactionSuccessful()
         } finally {

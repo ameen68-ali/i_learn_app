@@ -83,7 +83,8 @@ fun CourseDetailScreen(
     onDownloadChapteredCourse: () -> Unit = {},
     onCancelChapteredCourseDownload: () -> Unit = {},
     onDismissCourseDownloadError: () -> Unit = {},
-    onReverseOrder: () -> Unit = {}
+    onReverseOrder: () -> Unit = {},
+    onSplitPlaylistChapters: (suspend () -> Result<Pair<Int, Int>>)? = null
 ) {
     var selectedFilter by remember { mutableStateOf(LessonFilter.ALL) }
     var searchQuery by remember { mutableStateOf("") }
@@ -614,6 +615,65 @@ fun CourseDetailScreen(
                                         Icon(Icons.Default.PlayArrow, contentDescription = null)
                                     }
                                 }
+                            }
+                        }
+
+                        val hasUnsplitRemoteLessons = remember(course.sourceType, lessons) {
+                            course.sourceType == SourceType.YOUTUBE &&
+                                lessons.any { !it.isChapterClip && it.isAvailable && !it.remoteId.isNullOrBlank() && !it.hasOfflineVideo }
+                        }
+                        if (hasUnsplitRemoteLessons && onSplitPlaylistChapters != null) {
+                            var splittingChapters by remember(course.id) { mutableStateOf(false) }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    splittingChapters = true
+                                    scope.launch {
+                                        val res = onSplitPlaylistChapters()
+                                        splittingChapters = false
+                                        val msg = res.fold(
+                                            onSuccess = { (splitCount, chaptersCount) ->
+                                                if (splitCount > 0) {
+                                                    "تم تقسيم $splitCount دروس إلى $chaptersCount فصلاً داخل هذا الكورس"
+                                                } else {
+                                                    "لم ينشر المنشئ فصولاً زمنية لهذه الدروس على يوتيوب"
+                                                }
+                                            },
+                                            onFailure = { err ->
+                                                "تعذّر فحص فصول الدروس: ${err.message ?: "خطأ غير متوقع"}"
+                                            }
+                                        )
+                                        snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Long)
+                                    }
+                                },
+                                enabled = !splittingChapters && courseDownloadState == null,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 44.dp)
+                            ) {
+                                if (splittingChapters) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.FormatListNumbered,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (splittingChapters) {
+                                        "جاري استخراج فصول الدروس من يوتيوب…"
+                                    } else {
+                                        "استخراج وتقسيم فصول كل درس"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }

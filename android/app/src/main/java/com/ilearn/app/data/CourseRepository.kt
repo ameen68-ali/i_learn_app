@@ -220,6 +220,73 @@ class CourseRepository(
         dbHelper.reverseCourseLessonOrder(courseId)
     }
 
+    /**
+     * Scans unsplit online YouTube lessons inside an already-imported course, extracts any
+     * description or auto-chapters, replaces eligible lessons in-place cleanly, and returns
+     * `(splitVideosCount, createdChaptersCount)`.
+     */
+    suspend fun splitPlaylistLessonsIntoChapters(
+        course: Course,
+        lessons: List<Lesson>
+    ): Result<Pair<Int, Int>> = withContext(Dispatchers.IO) {
+        try {
+            require(course.sourceType == SourceType.YOUTUBE) { "الميزة متاحة لدروس يوتيوب فقط" }
+            val candidates = lessons.filter {
+                !it.isChapterClip && it.isAvailable && !it.remoteId.isNullOrBlank() && !it.hasOfflineVideo
+            }
+            if (candidates.isEmpty()) return@withContext Result.success(0 to 0)
+
+            val client = com.ilearn.app.youtube.YouTubeMetadataClient(context)
+            val details = client.fetchVideoDetailsAndChapters(
+                videoIds = candidates.mapNotNull { it.remoteId },
+                apiKey = com.ilearn.app.BuildConfig.YOUTUBE_API_KEY.trim(),
+                fetchAutoChaptersWhenMissing = true,
+                autoChapterCap = 30
+            )
+
+            var splitVideosCount = 0
+            var chaptersCreatedCount = 0
+            val expanded = mutableListOf<Lesson>()
+            for (lesson in lessons.sortedBy { it.orderIndex }) {
+                val info = lesson.remoteId?.let { details[it] }
+                val canSplit = !lesson.isChapterClip && lesson.isAvailable && !lesson.hasOfflineVideo
+                val chapters = if (canSplit) info?.chapters.orEmpty() else emptyList()
+                if (chapters.size >= 2) {
+                    splitVideosCount++
+                    chaptersCreatedCount += chapters.size
+                    val cleanParent = lesson.title.replace(Regex("^\\d+\\s*[-–.]\\s*"), "").trim().ifBlank { lesson.title }
+                    for (ch in chapters) {
+                        expanded.add(
+                            lesson.copy(
+                                id = "${lesson.id}:ch_${ch.startMs}",
+                                orderIndex = expanded.size + 1,
+                                title = "$cleanParent — ${ch.title}".take(200),
+                                durationMs = (ch.endMs - ch.startMs).coerceAtLeast(0L),
+                                clipStartMs = ch.startMs,
+                                clipEndMs = ch.endMs
+                            )
+                        )
+                    }
+                } else {
+                    expanded.add(lesson.copy(orderIndex = expanded.size + 1))
+                }
+            }
+
+            if (splitVideosCount > 0) {
+                dbHelper.insertCourseWithLessons(
+                    course.copy(lastSyncedAt = System.currentTimeMillis()),
+                    expanded
+                )
+                refreshData()
+            }
+            Result.success(splitVideosCount to chaptersCreatedCount)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     suspend fun removeOfflineYouTubeVideo(lesson: Lesson): Boolean {
         return youtubeDownloader.removeOfflineVideo(lesson)
     }

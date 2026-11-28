@@ -20,7 +20,7 @@ object YouTubeChapterParser {
     private val TIMESTAMP_TOKEN = Regex("(?:(\\d{1,2}):)?(\\d{1,2}):([0-5]\\d)")
     private val TRAILING_RANGE_TIMESTAMP = Regex("^[-–—~to\\s]+(?:\\d{1,2}:)?\\d{1,2}:[0-5]\\d\\b")
     private val BIDI_AND_INVISIBLE = Regex("[\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
-    private val CHAPTER_KEY_REGEX = Regex("\"(chapterRenderer|macroMarkersListItemRenderer)\"\\s*:")
+    private val CHAPTER_KEY_REGEX = Regex("\"(chapterRenderer|macroMarkersListItemRenderer|macroMarkersListItemModel)\"\\s*:")
 
     fun normalizeDigitsAndBidi(raw: String): String {
         val stripped = raw.replace(BIDI_AND_INVISIBLE, "")
@@ -89,34 +89,87 @@ object YouTubeChapterParser {
         if (html.isBlank()) return emptyList()
         val chapterRendererMarkers = mutableListOf<Pair<Long, String>>()
         val macroMarkers = mutableListOf<Pair<Long, String>>()
+        val androidModelMarkers = mutableListOf<Pair<Long, String>>()
 
         for (match in CHAPTER_KEY_REGEX.findAll(html)) {
             val rendererType = match.groupValues[1]
             val objStart = match.range.last + 1
             val jsonSlice = extractBalancedJsonObject(html, objStart) ?: continue
             runCatching {
-                val obj = JSONObject(jsonSlice)
+                val parsedObj = JSONObject(jsonSlice)
+                val obj = if (rendererType == "macroMarkersListItemModel") {
+                    parsedObj.optJSONObject("renderer") ?: parsedObj
+                } else {
+                    parsedObj
+                }
                 val title = extractRunsOrSimpleText(obj.optJSONObject("title")).trim().take(180)
                 if (title.isBlank()) return@runCatching
                 if (rendererType == "chapterRenderer") {
                     val startMs = obj.optLong("timeRangeStartMillis", -1L)
                     if (startMs >= 0L) chapterRendererMarkers.add(startMs to title)
                 } else {
-                    val startSecs = obj.optJSONObject("onTap")
-                        ?.optJSONObject("watchEndpoint")
-                        ?.optLong("startTimeSeconds", -1L) ?: -1L
-                    val startMs = if (startSecs >= 0L) {
-                        startSecs * 1000L
+                    val onTap = obj.optJSONObject("onTap")
+                    val directSecs = onTap?.optJSONObject("watchEndpoint")?.optLong("startTimeSeconds", -1L) ?: -1L
+                    val executorSecs = if (directSecs >= 0L) {
+                        directSecs
+                    } else {
+                        onTap?.optJSONObject("commandExecutorCommand")
+                            ?.optJSONArray("commands")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("watchEndpoint")
+                            ?.optLong("startTimeSeconds", -1L) ?: -1L
+                    }
+                    val startMs = if (executorSecs >= 0L) {
+                        executorSecs * 1000L
                     } else {
                         val timeText = extractRunsOrSimpleText(obj.optJSONObject("timeDescription"))
                         TIMESTAMP_TOKEN.find(timeText)?.let { parseTimestampMs(it) } ?: -1L
                     }
-                    if (startMs >= 0L) macroMarkers.add(startMs to title)
+                    if (startMs >= 0L) {
+                        if (rendererType == "macroMarkersListItemModel") {
+                            androidModelMarkers.add(startMs to title)
+                        } else {
+                            macroMarkers.add(startMs to title)
+                        }
+                    }
                 }
             }
         }
-        val preferred = if (chapterRendererMarkers.size >= 2) chapterRendererMarkers else macroMarkers
+        val preferred = when {
+            chapterRendererMarkers.size >= 2 -> chapterRendererMarkers
+            macroMarkers.size >= 2 -> macroMarkers
+            else -> androidModelMarkers
+        }
         return normalizeMarkers(preferred, videoDurationMs)
+    }
+
+    /**
+     * Reverses lesson order cleanly at the parent-video/group boundary when multiple videos
+     * exist (preserving chronological `0:00..end` order inside each lecture's chapters), or reverses
+     * lessons directly when a course consists of chapters from a single video.
+     */
+    fun orderLessonsPreservingChapters(
+        lessons: List<com.ilearn.app.data.Lesson>,
+        reverseGroups: Boolean
+    ): List<com.ilearn.app.data.Lesson> {
+        if (lessons.size < 2 || !reverseGroups) return lessons
+        val groups = linkedMapOf<String, MutableList<com.ilearn.app.data.Lesson>>()
+        for (lesson in lessons) {
+            val key = lesson.id.substringBefore(":ch_")
+            groups.getOrPut(key) { mutableListOf() }.add(lesson)
+        }
+        val reordered = if (groups.size >= 2) {
+            groups.values.toList().reversed().flatMap { group ->
+                if (group.size >= 2 && group.any { it.isChapterClip }) {
+                    group.sortedWith(compareBy({ it.clipStartMs }, { it.orderIndex }))
+                } else {
+                    group
+                }
+            }
+        } else {
+            lessons.reversed()
+        }
+        return reordered.mapIndexed { idx, lesson -> lesson.copy(orderIndex = idx + 1) }
     }
 
     fun normalizeMarkers(
@@ -220,6 +273,8 @@ object YouTubeChapterParser {
         if (obj == null) return ""
         val simple = obj.optString("simpleText").trim()
         if (simple.isNotBlank()) return simple
+        val elementsText = obj.optJSONObject("elementsAttributedString")?.optString("content").orEmpty().trim()
+        if (elementsText.isNotBlank()) return elementsText
         val runs: JSONArray = obj.optJSONArray("runs") ?: return ""
         return (0 until runs.length())
             .joinToString("") { runs.optJSONObject(it)?.optString("text").orEmpty() }
@@ -233,7 +288,7 @@ object YouTubeChapterParser {
         var inString = false
         var escaped = false
         val start = i
-        while (i < source.length && i - start <= 16_384) {
+        while (i < source.length && i - start <= 65_536) {
             val c = source[i]
             if (escaped) {
                 escaped = false

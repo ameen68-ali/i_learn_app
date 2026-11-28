@@ -216,6 +216,9 @@ class MainActivity : ComponentActivity() {
                                         onReverseOrder = {
                                             lifecycleScope.launch { repository.reverseCourseOrder(currentCourse.id) }
                                         },
+                                        onSplitPlaylistChapters = {
+                                            repository.splitPlaylistLessonsIntoChapters(currentCourse, lessons)
+                                        },
                                         onRefresh = { currentCourse.remoteId?.let { navController.navigate("youtube_import?playlist=$it") } },
                                         onBack = {
                                             playerController.pause()

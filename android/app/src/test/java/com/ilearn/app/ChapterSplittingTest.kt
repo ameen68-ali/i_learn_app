@@ -160,4 +160,57 @@ class ChapterSplittingTest {
         assertEquals(300_000L, chapters[1].startMs)
         assertEquals(900_000L, chapters[1].endMs)
     }
+
+    @Test fun parsesAndroidMacroMarkersListItemModelEvenWithLargeOnesiePayload() {
+        val bloat = "x".repeat(25_000)
+        val androidJson = """
+            {"engagementPanels":[{"engagementPanelSectionListRenderer":{"panelIdentifier":"engagement-panel-macro-markers-auto-chapters","content":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[
+                {"elementRenderer":{"newElement":{"type":{"componentType":{"model":{"macroMarkersListItemModel":{"renderer":{
+                    "title":{"elementsAttributedString":{"content":"Introduction to MAS"}},
+                    "timeDescription":{"elementsAttributedString":{"content":"0:00"}},
+                    "onTap":{"commandExecutorCommand":{"commands":[{"watchEndpoint":{"startTimeSeconds":0,"watchEndpointSupportedOnesieConfig":{"blob":"$bloat"}}}]}}
+                }}}}}}}},
+                {"elementRenderer":{"newElement":{"type":{"componentType":{"model":{"macroMarkersListItemModel":{"renderer":{
+                    "title":{"elementsAttributedString":{"content":"Lecture overview"}},
+                    "timeDescription":{"elementsAttributedString":{"content":"2:44"}}
+                }}}}}}}}
+            ]}}}}}}]}
+        """.trimIndent()
+
+        val chapters = YouTubeChapterParser.parseChaptersFromWatchHtml(androidJson, videoDurationMs = 900_000L)
+        assertEquals(2, chapters.size)
+        assertEquals("Introduction to MAS", chapters[0].title)
+        assertEquals(0L, chapters[0].startMs)
+        assertEquals(164_000L, chapters[0].endMs)
+        assertEquals("Lecture overview", chapters[1].title)
+        assertEquals(164_000L, chapters[1].startMs)
+        assertEquals(900_000L, chapters[1].endMs)
+    }
+
+    @Test fun reversesPlaylistVideoGroupsWhileKeepingInternalChaptersChronological() {
+        val lec11Ch1 = com.ilearn.app.data.Lesson("youtube:PL:it11:ch_0", "youtube:PL", 1, "Lec 11 - Intro", "", clipStartMs = 0L, clipEndMs = 300_000L)
+        val lec11Ch2 = com.ilearn.app.data.Lesson("youtube:PL:it11:ch_300000", "youtube:PL", 2, "Lec 11 - Core", "", clipStartMs = 300_000L, clipEndMs = 900_000L)
+        val guest = com.ilearn.app.data.Lesson("youtube:PL:guest", "youtube:PL", 3, "Guest Lecture", "")
+        val lec1Ch1 = com.ilearn.app.data.Lesson("youtube:PL:it1:ch_0", "youtube:PL", 4, "Lec 1 - Intro", "", clipStartMs = 0L, clipEndMs = 240_000L)
+        val lec1Ch2 = com.ilearn.app.data.Lesson("youtube:PL:it1:ch_240000", "youtube:PL", 5, "Lec 1 - Wrap", "", clipStartMs = 240_000L, clipEndMs = 600_000L)
+
+        val reversed = YouTubeChapterParser.orderLessonsPreservingChapters(
+            listOf(lec11Ch1, lec11Ch2, guest, lec1Ch1, lec1Ch2),
+            reverseGroups = true
+        )
+        assertEquals(
+            listOf("youtube:PL:it1:ch_0", "youtube:PL:it1:ch_240000", "youtube:PL:guest", "youtube:PL:it11:ch_0", "youtube:PL:it11:ch_300000"),
+            reversed.map { it.id }
+        )
+        assertEquals(listOf(1, 2, 3, 4, 5), reversed.map { it.orderIndex })
+
+        val singleVideoReversed = YouTubeChapterParser.orderLessonsPreservingChapters(
+            listOf(
+                com.ilearn.app.data.Lesson("youtube:video_x:ch_0", "youtube:video_x", 1, "Ch1", "", clipStartMs = 0L, clipEndMs = 100_000L),
+                com.ilearn.app.data.Lesson("youtube:video_x:ch_100000", "youtube:video_x", 2, "Ch2", "", clipStartMs = 100_000L, clipEndMs = 200_000L)
+            ),
+            reverseGroups = true
+        )
+        assertEquals(listOf("youtube:video_x:ch_100000", "youtube:video_x:ch_0"), singleVideoReversed.map { it.id })
+    }
 }

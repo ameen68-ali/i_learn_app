@@ -89,19 +89,38 @@ class YouTubeTranscriptClient(baseClient: OkHttpClient = sharedClient) {
         if (fromHtml.size >= 2) return@withContext fromHtml
 
         val innertubeKey = extractInnertubeApiKey(html) ?: return@withContext emptyList()
+        val webNextJson = runCatching {
+            fetchNextPayload(innertubeKey, videoId, clientName = "WEB", clientVersion = "2.20241120.01.00", userAgent = DESKTOP_UA)
+        }.getOrDefault("")
+        val fromWebNext = YouTubeChapterParser.parseChaptersFromWatchHtml(webNextJson, videoDurationMs)
+        if (fromWebNext.size >= 2) return@withContext fromWebNext
+
+        val androidNextJson = runCatching {
+            fetchNextPayload(innertubeKey, videoId, clientName = "ANDROID", clientVersion = "20.10.38", userAgent = ANDROID_UA)
+        }.getOrDefault("")
+        YouTubeChapterParser.parseChaptersFromWatchHtml(androidNextJson, videoDurationMs)
+    }
+
+    private suspend fun fetchNextPayload(
+        innertubeKey: String,
+        videoId: String,
+        clientName: String,
+        clientVersion: String,
+        userAgent: String
+    ): String {
         val body = JSONObject()
             .put("context", JSONObject().put("client", JSONObject()
-                .put("clientName", "WEB")
-                .put("clientVersion", "2.20241120.01.00")))
+                .put("clientName", clientName)
+                .put("clientVersion", clientVersion)))
             .put("videoId", videoId)
             .toString()
         val request = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/next?key=$innertubeKey")
             .post(body.toRequestBody("application/json".toMediaType()))
-            .header("User-Agent", DESKTOP_UA)
+            .header("User-Agent", userAgent)
+            .header("Cookie", CONSENT_COOKIE)
             .build()
-        val nextJson = executeCall(request, maxBytes = 4_000_000)
-        YouTubeChapterParser.parseChaptersFromWatchHtml(nextJson, videoDurationMs)
+        return executeCall(request, maxBytes = 4_000_000)
     }
 
     suspend fun downloadAsVtt(track: YouTubeCaptionTrack): String = withContext(Dispatchers.IO) {
@@ -139,6 +158,7 @@ class YouTubeTranscriptClient(baseClient: OkHttpClient = sharedClient) {
             .url("https://www.youtube.com/youtubei/v1/player?key=$innertubeKey")
             .post(body.toRequestBody("application/json".toMediaType()))
             .header("User-Agent", userAgent)
+            .header("Cookie", CONSENT_COOKIE)
             .build()
         val responseText = executeCall(request, maxBytes = 3_000_000)
         return parseCaptionTracks(responseText)
@@ -152,6 +172,10 @@ class YouTubeTranscriptClient(baseClient: OkHttpClient = sharedClient) {
     ): String {
         val builder = Request.Builder().url(url).header("User-Agent", userAgent)
         if (!acceptLanguage.isNullOrBlank()) builder.header("Accept-Language", acceptLanguage)
+        val host = runCatching { URI(url).host?.lowercase(Locale.US) }.getOrNull().orEmpty()
+        if (host == "youtube.com" || host.endsWith(".youtube.com")) {
+            builder.header("Cookie", CONSENT_COOKIE)
+        }
         return executeCall(builder.build(), maxBytes)
     }
 
@@ -190,6 +214,7 @@ class YouTubeTranscriptClient(baseClient: OkHttpClient = sharedClient) {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         private const val ANDROID_UA = "com.google.android.youtube/20.10.38 (Linux; U; Android 14)"
         private const val IOS_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 17_5 like Mac OS X)"
+        private const val CONSENT_COOKIE = "SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb.20210328-17-p0.en+FX+678"
         private val INNERTUBE_KEY_REGEX = Regex("\"INNERTUBE_API_KEY\"\\s*:\\s*\"([A-Za-z0-9_-]{20,80})\"")
         private val VTT_INLINE_TAG_REGEX = Regex("<[^>]*>")
         private val VTT_TIMESTAMP_REGEX = Regex("(?:\\d{1,3}:)?\\d{2}:\\d{2}[.,]\\d{3}")

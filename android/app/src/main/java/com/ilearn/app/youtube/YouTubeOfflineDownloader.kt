@@ -71,12 +71,17 @@ class YouTubeOfflineDownloader(
         val targets = lessons
             .filter { it.sourceType == SourceType.YOUTUBE && it.isAvailable && !it.remoteId.isNullOrBlank() && !it.hasOfflineVideo }
             .sortedBy { it.orderIndex }
-        if (targets.isEmpty()) return
-        val videoId = targets.first().remoteId ?: return
-        if (!videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) return
+        val videoGroups = targets
+            .mapNotNull { lesson ->
+                val vid = lesson.remoteId?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
+                if (vid != null) vid to lesson else null
+            }
+            .groupBy({ it.first }, { it.second })
+            .toList()
+        if (videoGroups.isEmpty()) return
         if (activeCourseJobs.containsKey(course.id)) return
 
-        // Cancel any conflicting per-chapter jobs before downloading once for the entire video.
+        // Cancel any conflicting per-chapter jobs before downloading each source video once.
         targets.forEach { cancelDownload(it.id) }
         dismissCourseError(course.id)
         _courseDownloads.update {
@@ -86,75 +91,91 @@ class YouTubeOfflineDownloader(
         val job = scope.launch {
             val coursesRoot = coursesRootDir(appContext)
             val courseDir = courseDirFor(coursesRoot, course.id)
-            val tempDir = File(courseDir, ".tmp_batch_${safeSlug(videoId)}").apply {
-                deleteRecursively()
-                mkdirs()
-            }
+            val videosDir = File(courseDir, "compressed_videos").apply { mkdirs() }
             val procId = processIdFor("batch_${course.id}")
+            val groupCount = videoGroups.size.coerceAtLeast(1)
             try {
-                val transcriptsDeferred = async {
-                    transcriptClient.downloadPreferredTracksAsVtt(videoId)
-                }
-
                 ensureInitialized()
-                updateCourseProgress(course.id, 0.02f, "جاري تحميل الفيديو الكامل (360p) مرة واحدة…", -1L)
-
-                val fullVideo = download360pWithRetry(
-                    videoId = videoId,
-                    tempDir = tempDir,
-                    procId = procId,
-                    onStage = { progress, stage, eta ->
-                        updateCourseProgress(course.id, (progress * 0.72f).coerceIn(0f, 0.72f), stage, eta)
+                videoGroups.forEachIndexed { gIdx, (videoId, groupLessons) ->
+                    val tempDir = File(courseDir, ".tmp_batch_${safeSlug(videoId)}").apply {
+                        deleteRecursively()
+                        mkdirs()
                     }
-                )
+                    try {
+                        val groupBase = gIdx.toFloat() / groupCount
+                        val groupSpan = 1f / groupCount
+                        val prefix = if (groupCount > 1) "فيديو ${gIdx + 1}/$groupCount: " else ""
 
-                val (rawArVtt, rawEnVtt) = transcriptsDeferred.await()
-                val videosDir = File(courseDir, "compressed_videos").apply { mkdirs() }
-                val total = targets.size.coerceAtLeast(1)
+                        val transcriptsDeferred = async {
+                            transcriptClient.downloadPreferredTracksAsVtt(videoId)
+                        }
 
-                targets.forEachIndexed { idx, lesson ->
-                    val fraction = 0.72f + (0.27f * idx.toFloat() / total)
-                    updateCourseProgress(course.id, fraction, "تقسيم الفصل ${idx + 1} من $total: ${lesson.title}", 0L)
+                        updateCourseProgress(course.id, groupBase + groupSpan * 0.02f, "${prefix}جاري تحميل الفيديو الكامل (360p)…", -1L)
 
-                    val stem = lessonFileStem(lesson.orderIndex, lesson.id)
-                    val outMp4 = File(videosDir, "$stem.mp4")
-
-                    val split = if (lesson.isChapterClip) {
-                        com.ilearn.app.utils.VideoChapterSplitter.splitChapter(
-                            sourceFile = fullVideo,
-                            outputFile = outMp4,
-                            startMs = lesson.clipStartMs,
-                            endMs = lesson.clipEndMs
+                        val fullVideo = download360pWithRetry(
+                            videoId = videoId,
+                            tempDir = tempDir,
+                            procId = procId,
+                            onStage = { progress, stage, eta ->
+                                updateCourseProgress(
+                                    course.id,
+                                    (groupBase + groupSpan * (progress * 0.72f)).coerceIn(0f, 0.99f),
+                                    "$prefix$stage",
+                                    eta
+                                )
+                            }
                         )
-                    } else {
-                        fullVideo.copyTo(outMp4, overwrite = true)
-                        val dur = if (lesson.durationMs > 0L) lesson.durationMs else probeDurationMs(outMp4)
-                        com.ilearn.app.utils.ChapterSplitResult(outMp4, 0L, dur, dur)
-                    }
 
-                    val arVtt = rawArVtt?.let { vtt ->
-                        if (lesson.isChapterClip) YouTubeChapterParser.sliceAndRebaseVtt(vtt, split.actualStartMs, split.actualEndMs) else vtt
-                    }
-                    val enVtt = rawEnVtt?.let { vtt ->
-                        if (lesson.isChapterClip) YouTubeChapterParser.sliceAndRebaseVtt(vtt, split.actualStartMs, split.actualEndMs) else vtt
-                    }
+                        val (rawArVtt, rawEnVtt) = transcriptsDeferred.await()
+                        val totalInGroup = groupLessons.size.coerceAtLeast(1)
 
-                    val arFile = arVtt?.let { vtt ->
-                        File(courseDir, "subtitles_ar").apply { mkdirs() }
-                            .let { dir -> File(dir, "$stem.vtt").apply { writeText(vtt, Charsets.UTF_8) } }
-                    }
-                    val enFile = enVtt?.let { vtt ->
-                        File(courseDir, "subtitles_en").apply { mkdirs() }
-                            .let { dir -> File(dir, "$stem.vtt").apply { writeText(vtt, Charsets.UTF_8) } }
-                    }
+                        groupLessons.forEachIndexed { idx, lesson ->
+                            val fraction = groupBase + groupSpan * (0.72f + (0.27f * idx.toFloat() / totalInGroup))
+                            updateCourseProgress(course.id, fraction.coerceIn(0f, 0.99f), "${prefix}تقسيم ${idx + 1}/$totalInGroup: ${lesson.title}", 0L)
 
-                    dbHelper.setLessonOfflineMedia(
-                        lessonId = lesson.id,
-                        videoPath = outMp4.absolutePath,
-                        subArPath = arFile?.absolutePath ?: lesson.subArPath,
-                        subEnPath = enFile?.absolutePath ?: lesson.subEnPath,
-                        durationMs = split.durationMs
-                    )
+                            val stem = lessonFileStem(lesson.orderIndex, lesson.id)
+                            val outMp4 = File(videosDir, "$stem.mp4")
+
+                            val split = if (lesson.isChapterClip) {
+                                com.ilearn.app.utils.VideoChapterSplitter.splitChapter(
+                                    sourceFile = fullVideo,
+                                    outputFile = outMp4,
+                                    startMs = lesson.clipStartMs,
+                                    endMs = lesson.clipEndMs
+                                )
+                            } else {
+                                fullVideo.copyTo(outMp4, overwrite = true)
+                                val dur = if (lesson.durationMs > 0L) lesson.durationMs else probeDurationMs(outMp4)
+                                com.ilearn.app.utils.ChapterSplitResult(outMp4, 0L, dur, dur)
+                            }
+
+                            val arVtt = rawArVtt?.let { vtt ->
+                                if (lesson.isChapterClip) YouTubeChapterParser.sliceAndRebaseVtt(vtt, split.actualStartMs, split.actualEndMs) else vtt
+                            }
+                            val enVtt = rawEnVtt?.let { vtt ->
+                                if (lesson.isChapterClip) YouTubeChapterParser.sliceAndRebaseVtt(vtt, split.actualStartMs, split.actualEndMs) else vtt
+                            }
+
+                            val arFile = arVtt?.let { vtt ->
+                                File(courseDir, "subtitles_ar").apply { mkdirs() }
+                                    .let { dir -> File(dir, "$stem.vtt").apply { writeText(vtt, Charsets.UTF_8) } }
+                            }
+                            val enFile = enVtt?.let { vtt ->
+                                File(courseDir, "subtitles_en").apply { mkdirs() }
+                                    .let { dir -> File(dir, "$stem.vtt").apply { writeText(vtt, Charsets.UTF_8) } }
+                            }
+
+                            dbHelper.setLessonOfflineMedia(
+                                lessonId = lesson.id,
+                                videoPath = outMp4.absolutePath,
+                                subArPath = arFile?.absolutePath ?: lesson.subArPath,
+                                subEnPath = enFile?.absolutePath ?: lesson.subEnPath,
+                                durationMs = split.durationMs
+                            )
+                        }
+                    } finally {
+                        tempDir.deleteRecursively()
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -166,7 +187,6 @@ class YouTubeOfflineDownloader(
             } finally {
                 activeCourseJobs.remove(course.id)
                 _courseDownloads.update { it - course.id }
-                tempDir.deleteRecursively()
             }
         }
         activeCourseJobs[course.id] = job
