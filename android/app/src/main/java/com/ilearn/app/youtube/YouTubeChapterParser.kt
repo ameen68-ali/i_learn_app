@@ -174,11 +174,12 @@ object YouTubeChapterParser {
 
     fun normalizeMarkers(
         rawMarkers: List<Pair<Long, String>>,
-        videoDurationMs: Long
+        videoDurationMs: Long,
+        minChapterMs: Long = MIN_CHAPTER_MS
     ): List<VideoChapter> {
         if (rawMarkers.isEmpty()) return emptyList()
 
-        // Keep strictly ascending markers before filtering out micro-transitions (<15s apart).
+        // Keep strictly ascending markers before filtering out micro-transitions (<minChapterMs apart).
         val ascending = mutableListOf<Pair<Long, String>>()
         for ((ts, title) in rawMarkers) {
             if (videoDurationMs > 0L && ts >= videoDurationMs - 2_000L) continue
@@ -191,7 +192,7 @@ object YouTubeChapterParser {
 
         val anchored = when {
             ascending.first().first == 0L -> ascending
-            ascending.first().first < MIN_CHAPTER_MS ->
+            ascending.first().first < minChapterMs ->
                 listOf(0L to ascending.first().second) + ascending.drop(1)
             else -> listOf(0L to "المقدمة • Intro") + ascending
         }
@@ -200,7 +201,7 @@ object YouTubeChapterParser {
         for ((idx, item) in anchored.withIndex()) {
             if (spaced.isEmpty()) {
                 spaced.add(item)
-            } else if (item.first - spaced.last().first >= MIN_CHAPTER_MS || (spaced.size == 1 && idx == anchored.lastIndex)) {
+            } else if (item.first - spaced.last().first >= minChapterMs || (spaced.size == 1 && idx == anchored.lastIndex)) {
                 spaced.add(item)
             }
         }

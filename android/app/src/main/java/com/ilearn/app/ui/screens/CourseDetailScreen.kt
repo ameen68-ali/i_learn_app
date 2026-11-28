@@ -84,7 +84,9 @@ fun CourseDetailScreen(
     onCancelChapteredCourseDownload: () -> Unit = {},
     onDismissCourseDownloadError: () -> Unit = {},
     onReverseOrder: () -> Unit = {},
-    onSplitPlaylistChapters: (suspend () -> Result<Pair<Int, Int>>)? = null
+    onSplitPlaylistChapters: (suspend () -> Result<Pair<Int, Int>>)? = null,
+    onAiSplitUnsplitLessons: (suspend () -> Result<Pair<Int, Int>>)? = null,
+    onAiRechapterVideoGroup: (suspend (String) -> Result<Int>)? = null
 ) {
     var selectedFilter by remember { mutableStateOf(LessonFilter.ALL) }
     var searchQuery by remember { mutableStateOf("") }
@@ -377,7 +379,7 @@ fun CourseDetailScreen(
                         }
                     }
                     if (course.sourceType == com.ilearn.app.data.SourceType.YOUTUBE &&
-                        lessons.any { it.isChapterClip && it.isAvailable && !it.hasOfflineVideo }
+                        lessons.any { it.isChapterClip && it.canAccessRemoteVideo && !it.hasOfflineVideo }
                     ) {
                         if (courseDownloadState != null) {
                             IconButton(
@@ -620,7 +622,7 @@ fun CourseDetailScreen(
 
                         val hasUnsplitRemoteLessons = remember(course.sourceType, lessons) {
                             course.sourceType == SourceType.YOUTUBE &&
-                                lessons.any { !it.isChapterClip && it.isAvailable && !it.remoteId.isNullOrBlank() && !it.hasOfflineVideo }
+                                lessons.any { !it.isChapterClip && it.canAccessRemoteVideo && !it.hasOfflineVideo }
                         }
                         if (hasUnsplitRemoteLessons && onSplitPlaylistChapters != null) {
                             var splittingChapters by remember(course.id) { mutableStateOf(false) }
@@ -673,6 +675,189 @@ fun CourseDetailScreen(
                                     },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        val aiEligibleGroups = remember(course.sourceType, lessons) {
+                            if (course.sourceType != SourceType.YOUTUBE) {
+                                emptyList()
+                            } else {
+                                lessons
+                                    .sortedBy { it.orderIndex }
+                                    .groupBy { it.id.substringBefore(":ch_") }
+                                    .entries
+                                    .mapNotNull { (groupKey, groupLessons) ->
+                                        val firstAccess = groupLessons.firstOrNull { it.canAccessRemoteVideo } ?: return@mapNotNull null
+                                        val rawTitle = firstAccess.title
+                                            .substringBefore(" — ")
+                                            .replace(Regex("^\\d+\\s*[-–.]\\s*"), "")
+                                            .trim()
+                                            .ifBlank { firstAccess.title }
+                                        Triple(groupKey, rawTitle, groupLessons)
+                                    }
+                            }
+                        }
+                        if (aiEligibleGroups.isNotEmpty() && (onAiSplitUnsplitLessons != null || onAiRechapterVideoGroup != null)) {
+                            var showAiChapterDialog by remember(course.id) { mutableStateOf(false) }
+                            var aiChapterBusy by remember(course.id) { mutableStateOf(false) }
+
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    if (!hasConfiguredAi) {
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("أضف مفتاح الذكاء الاصطناعي من الإعدادات أولاً لتقسيم الفصول تلقائياً من النص")
+                                        }
+                                    } else {
+                                        showAiChapterDialog = true
+                                    }
+                                },
+                                enabled = !aiChapterBusy && courseDownloadState == null,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 44.dp)
+                            ) {
+                                if (aiChapterBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (aiChapterBusy) {
+                                        "جاري تقسيم الفصول بالذكاء الاصطناعي…"
+                                    } else {
+                                        "تقسيم / تصحيح الفصول بالـ AI (من النص)"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            if (showAiChapterDialog) {
+                                val unsplitGroups = aiEligibleGroups.filter { (_, _, gl) -> gl.size == 1 && !gl.first().isChapterClip && !gl.first().hasOfflineVideo }
+                                AlertDialog(
+                                    onDismissRequest = { if (!aiChapterBusy) showAiChapterDialog = false },
+                                    icon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.secondary) },
+                                    title = { Text("تقسيم وتصحيح الفصول بالـ AI") },
+                                    text = {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(max = 360.dp)
+                                                .verticalScroll(rememberScrollState()),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = "يقرأ الذكاء الاصطناعي النص الكامل للفيديو ويُقسّمه بدقة حسب الموضوعات (حتى لو لم ينشر المنشئ فصولاً أو كانت التوقيتات غير مضبوطة).",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            if (unsplitGroups.isNotEmpty() && onAiSplitUnsplitLessons != null) {
+                                                FilledTonalButton(
+                                                    enabled = !aiChapterBusy,
+                                                    onClick = {
+                                                        aiChapterBusy = true
+                                                        scope.launch {
+                                                            val res = onAiSplitUnsplitLessons()
+                                                            aiChapterBusy = false
+                                                            showAiChapterDialog = false
+                                                            val msg = res.fold(
+                                                                onSuccess = { (videos, chapters) ->
+                                                                    if (videos > 0) "تم تقسيم $videos دروس بالـ AI إلى $chapters فصلاً"
+                                                                    else "لم تتوفر ترجمات للدروس غير المقسّمة لتقسيمها بالـ AI"
+                                                                },
+                                                                onFailure = { err ->
+                                                                    "تعذّر التقسيم بالـ AI: ${err.message ?: "خطأ غير متوقع"}"
+                                                                }
+                                                            )
+                                                            snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Long)
+                                                        }
+                                                    },
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text("تقسيم جميع الدروس غير المقسّمة (${unsplitGroups.size})")
+                                                }
+                                            }
+                                            if (onAiRechapterVideoGroup != null) {
+                                                HorizontalDivider()
+                                                aiEligibleGroups.forEach { (groupKey, groupTitle, groupLessons) ->
+                                                    val chapterCount = groupLessons.count { it.isChapterClip }
+                                                    Surface(
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                                        onClick = {
+                                                            if (!aiChapterBusy) {
+                                                                aiChapterBusy = true
+                                                                scope.launch {
+                                                                    val res = onAiRechapterVideoGroup(groupKey)
+                                                                    aiChapterBusy = false
+                                                                    showAiChapterDialog = false
+                                                                    val msg = res.fold(
+                                                                        onSuccess = { count ->
+                                                                            "تم إعادة تقسيم \"$groupTitle\" إلى $count فصلاً بدقة"
+                                                                        },
+                                                                        onFailure = { err ->
+                                                                            "تعذّر تقسيم \"$groupTitle\": ${err.message ?: "خطأ غير متوقع"}"
+                                                                        }
+                                                                    )
+                                                                    snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Long)
+                                                                }
+                                                            }
+                                                        },
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                        ) {
+                                                            Column(modifier = Modifier.weight(1f)) {
+                                                                Text(
+                                                                    text = groupTitle,
+                                                                    style = MaterialTheme.typography.bodySmall,
+                                                                    fontWeight = FontWeight.SemiBold,
+                                                                    maxLines = 2,
+                                                                    overflow = TextOverflow.Ellipsis
+                                                                )
+                                                                Text(
+                                                                    text = if (chapterCount >= 2) "$chapterCount فصول حالياً — إعادة تقسيم" else "غير مقسّم — تقسيم بالـ AI",
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = MaterialTheme.colorScheme.primary
+                                                                )
+                                                            }
+                                                            Icon(
+                                                                Icons.Default.AutoAwesome,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(18.dp),
+                                                                tint = MaterialTheme.colorScheme.secondary
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    confirmButton = {
+                                        TextButton(
+                                            enabled = !aiChapterBusy,
+                                            onClick = { showAiChapterDialog = false }
+                                        ) { Text("إغلاق") }
+                                    }
                                 )
                             }
                         }
@@ -1004,6 +1189,19 @@ fun LessonItemCard(
                                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                                 )
                             }
+                        } else if (lesson.sourceType == SourceType.YOUTUBE && !lesson.isAvailable && lesson.canAccessRemoteVideo) {
+                            Surface(
+                                color = Color(0xFFF59E0B).copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    text = "⬇️ أوفلاين فقط",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFB45309),
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                )
+                            }
                         }
 
                         if (lesson.hasArabicAudio) {
@@ -1064,7 +1262,7 @@ fun LessonItemCard(
                 Spacer(modifier = Modifier.width(8.dp))
 
                 // Compact 2x2 action icon grid keeps the card spacious and uncluttered
-                val hasYoutubeDownload = lesson.sourceType == SourceType.YOUTUBE && lesson.isAvailable && lesson.remoteId != null
+                val hasYoutubeDownload = lesson.canAccessRemoteVideo
                 val iconCellSize = if (hasYoutubeDownload && (canTranslateToArabic || translationState != null)) 40.dp else 44.dp
 
                 Column(

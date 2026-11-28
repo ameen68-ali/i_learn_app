@@ -28,8 +28,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ilearn.app.BuildConfig
 import com.ilearn.app.data.CourseRepository
+import com.ilearn.app.tutor.AiChapterGenerator
 import com.ilearn.app.youtube.PlaylistPreview
 import com.ilearn.app.youtube.PlaylistUrlParser
+import com.ilearn.app.youtube.VideoChapter
 import com.ilearn.app.youtube.YouTubeChapterParser
 import com.ilearn.app.youtube.YouTubeImportTarget
 import com.ilearn.app.youtube.YouTubeMetadataClient
@@ -70,6 +72,8 @@ fun YouTubeImportScreen(
     var reverseOrder by remember { mutableStateOf(false) }
     var showManualChapters by remember { mutableStateOf(false) }
     var manualChaptersText by remember { mutableStateOf("") }
+    var aiChapters by remember { mutableStateOf<List<VideoChapter>>(emptyList()) }
+    var aiBusy by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
@@ -163,6 +167,8 @@ fun YouTubeImportScreen(
                     preview = null
                     manualChaptersText = ""
                     showManualChapters = false
+                    aiChapters = emptyList()
+                    aiBusy = false
                     reverseOrder = false
                     try {
                         val loadedPreview = YouTubeMetadataClient(context).preview(
@@ -181,7 +187,7 @@ fun YouTubeImportScreen(
                             loadedPreview.detectedChaptersCount >= 2 ->
                                 "تم اكتشاف ${loadedPreview.detectedChaptersCount} فصلاً داخل الفيديو — راجِعها قبل الإضافة"
                             loadedPreview.isSingleVideo ->
-                                "لم يُعثر على فصول تلقائياً — يمكنك لصق التوقيتات يدوياً أو استيراده كدرس واحد"
+                                "لم يُعثر على فصول تلقائياً — يمكنك التقسيم بالـ AI أو لصق التوقيتات يدوياً"
                             else -> "راجِع الدروس قبل إضافتها للمكتبة"
                         }
                     } catch (e: CancellationException) {
@@ -213,6 +219,7 @@ fun YouTubeImportScreen(
                         preferPlaylistMode = false
                         manualChaptersText = ""
                         showManualChapters = false
+                        aiChapters = emptyList()
                         reverseOrder = false
                     },
                     label = { Text("رابط قائمة تشغيل أو فيديو • YouTube URL") },
@@ -230,6 +237,7 @@ fun YouTubeImportScreen(
                                     preferPlaylistMode = false
                                     manualChaptersText = ""
                                     showManualChapters = false
+                                    aiChapters = emptyList()
                                     reverseOrder = false
                                 }
                             ) {
@@ -402,25 +410,29 @@ fun YouTubeImportScreen(
                         emptyList()
                     }
                 }
-                val manualChapterLessons = remember(result, manualChapters) {
-                    val base = result.unsplitFallbackLesson
-                    if (base != null && manualChapters.size >= 2) {
-                        manualChapters.mapIndexed { idx, ch ->
-                            base.copy(
-                                id = "${result.course.id}:ch_${ch.startMs}",
-                                orderIndex = idx + 1,
-                                title = ch.title,
-                                durationMs = (ch.endMs - ch.startMs).coerceAtLeast(0L),
-                                clipStartMs = ch.startMs,
-                                clipEndMs = ch.endMs
-                            )
-                        }
-                    } else {
-                        emptyList()
+                fun chaptersToLessons(chapters: List<VideoChapter>): List<com.ilearn.app.data.Lesson> {
+                    val base = result.unsplitFallbackLesson ?: return emptyList()
+                    if (chapters.size < 2) return emptyList()
+                    return chapters.mapIndexed { idx, ch ->
+                        base.copy(
+                            id = "${result.course.id}:ch_${ch.startMs}",
+                            orderIndex = idx + 1,
+                            title = ch.title,
+                            durationMs = (ch.endMs - ch.startMs).coerceAtLeast(0L),
+                            clipStartMs = ch.startMs,
+                            clipEndMs = ch.endMs
+                        )
                     }
                 }
-                val effectiveChaptersCount = if (manualChapterLessons.size >= 2) {
-                    manualChapterLessons.size
+                val manualChapterLessons = remember(result, manualChapters) { chaptersToLessons(manualChapters) }
+                val aiChapterLessons = remember(result, aiChapters) { chaptersToLessons(aiChapters) }
+                val overrideChapterLessons = when {
+                    manualChapterLessons.size >= 2 -> manualChapterLessons
+                    aiChapterLessons.size >= 2 -> aiChapterLessons
+                    else -> emptyList()
+                }
+                val effectiveChaptersCount = if (overrideChapterLessons.size >= 2) {
+                    overrideChapterLessons.size
                 } else {
                     result.detectedChaptersCount
                 }
@@ -430,11 +442,11 @@ fun YouTubeImportScreen(
                 val hasSingleVideoChapterSplit = result.isSingleVideo &&
                     effectiveChaptersCount >= 2 &&
                     result.unsplitFallbackLesson != null
-                val baseLessons = remember(result, splitIntoChapters, manualChapterLessons) {
+                val baseLessons = remember(result, splitIntoChapters, overrideChapterLessons) {
                     when {
-                        result.isSingleVideo && manualChapterLessons.size >= 2 ->
+                        result.isSingleVideo && overrideChapterLessons.size >= 2 ->
                             if (splitIntoChapters || result.unsplitFallbackLesson == null) {
-                                manualChapterLessons
+                                overrideChapterLessons
                             } else {
                                 listOf(result.unsplitFallbackLesson)
                             }
@@ -469,7 +481,7 @@ fun YouTubeImportScreen(
                                 modifier = Modifier.weight(1f)
                             )
                             FilledIconButton(
-                                enabled = !busy && shownLessons.isNotEmpty(),
+                                enabled = !busy && !aiBusy && shownLessons.isNotEmpty(),
                                 onClick = {
                                     job = scope.launch {
                                         busy = true
@@ -500,6 +512,71 @@ fun YouTubeImportScreen(
                         }
 
                         if (result.isSingleVideo && result.unsplitFallbackLesson != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    val profile = repository.providerProfiles.active()
+                                    val aiKey = profile?.let { repository.providerProfiles.key(it) }.orEmpty()
+                                    val videoId = result.unsplitFallbackLesson.remoteId
+                                    if (profile == null || aiKey.isBlank()) {
+                                        errorMessage = "أضف مزوّد الذكاء الاصطناعي ومفتاح API من الإعدادات أولاً لتقسيم الفصول تلقائياً"
+                                    } else if (videoId != null) {
+                                        scope.launch {
+                                            aiBusy = true
+                                            errorMessage = null
+                                            statusMessage = "جاري قراءة النص الكامل وتقسيم المواضيع بالـ AI…"
+                                            try {
+                                                val res = AiChapterGenerator.generateChaptersForVideo(
+                                                    videoId = videoId,
+                                                    videoTitle = result.course.title,
+                                                    videoDurationMs = result.fullVideoDurationMs,
+                                                    profile = profile,
+                                                    apiKey = aiKey
+                                                )
+                                                aiChapters = res.chapters
+                                                manualChaptersText = ""
+                                                showManualChapters = false
+                                                splitIntoChapters = true
+                                                statusMessage = "تم تقسيم الفيديو بالـ AI إلى ${res.chapters.size} فصلاً حسب الموضوعات"
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (e: Exception) {
+                                                statusMessage = null
+                                                errorMessage = e.message ?: "تعذّر تقسيم الفصول بالذكاء الاصطناعي"
+                                            } finally {
+                                                aiBusy = false
+                                            }
+                                        }
+                                    }
+                                },
+                                enabled = !busy && !aiBusy,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 44.dp)
+                            ) {
+                                if (aiBusy) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(
+                                        Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = when {
+                                        aiBusy -> "جاري قراءة النص وتقسيم المواضيع بالـ AI…"
+                                        aiChapterLessons.size >= 2 -> "إعادة التقسيم بالمواضيع بالـ AI (مفعّل: ${aiChapterLessons.size} فصول)"
+                                        result.detectedChaptersCount >= 2 -> "إعادة تقسيم الفصول بالمواضيع بالـ AI"
+                                        else -> "تقسيم تلقائي بالمواضيع بالـ AI (من النص)"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                 shape = RoundedCornerShape(12.dp),
@@ -671,6 +748,7 @@ fun YouTubeImportScreen(
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             val availableCount = shownLessons.count { it.isAvailable }
+                            val downloadOnlyCount = shownLessons.count { !it.isAvailable && it.canAccessRemoteVideo }
                             Surface(
                                 color = MaterialTheme.colorScheme.primaryContainer,
                                 shape = RoundedCornerShape(8.dp)
@@ -694,6 +772,20 @@ fun YouTubeImportScreen(
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                 )
+                            }
+                            if (downloadOnlyCount > 0) {
+                                Surface(
+                                    color = Color(0xFFF59E0B).copy(alpha = 0.18f),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        text = "$downloadOnlyCount أوفلاين فقط",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color(0xFFB45309),
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
                         }
 

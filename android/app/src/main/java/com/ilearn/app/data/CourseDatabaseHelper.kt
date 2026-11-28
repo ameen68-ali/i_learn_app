@@ -1084,4 +1084,67 @@ class CourseDatabaseHelper(context: Context, databaseName: String = DATABASE_NAM
         }
         notifyChanged()
     }
+
+    /**
+     * Replaces a specific subset of lesson IDs (e.g. when AI re-chapters a video with new timestamps)
+     * cleanly in a single transaction while preserving offline media and progress for all other lessons.
+     */
+    suspend fun replaceCourseLessonsSafely(
+        course: Course,
+        supersededIds: Set<String>,
+        updatedLessons: List<Lesson>
+    ) = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        val keepIds = updatedLessons.map { it.id }.toSet()
+        val toDelete = supersededIds.filter { it !in keepIds }
+        db.beginTransaction()
+        try {
+            val courseValues = ContentValues().apply {
+                put(COL_ID, course.id)
+                put(COL_TITLE, course.title)
+                put(COL_FOLDER_PATH, course.folderPath)
+                put(COL_DATE_ADDED, course.dateAdded)
+                put("source_type", course.sourceType.name)
+                put("remote_id", course.remoteId)
+                put("last_synced_at", course.lastSyncedAt)
+            }
+            upsert(db, TABLE_COURSES, courseValues)
+
+            for (oldId in toDelete) {
+                db.delete(TABLE_PROGRESS, "$COL_LESSON_ID = ?", arrayOf(oldId))
+                db.delete(TABLE_NOTES, "$COL_LESSON_ID = ?", arrayOf(oldId))
+                db.delete(TABLE_STUDY_PACKS, "$COL_LESSON_ID = ?", arrayOf(oldId))
+                db.delete(TABLE_FLASHCARDS, "$COL_LESSON_ID = ?", arrayOf(oldId))
+                db.delete(TABLE_LESSONS, "$COL_ID = ?", arrayOf(oldId))
+            }
+
+            for (lesson in updatedLessons) {
+                val lessonValues = ContentValues().apply {
+                    put(COL_ID, lesson.id)
+                    put(COL_COURSE_ID, lesson.courseId)
+                    put(COL_ORDER_INDEX, lesson.orderIndex)
+                    put(COL_TITLE, lesson.title)
+                    put(COL_VIDEO_PATH, lesson.videoPath)
+                    put(COL_SUB_AR_PATH, lesson.subArPath)
+                    put(COL_SUB_EN_PATH, lesson.subEnPath)
+                    put(COL_AUDIO_AR_PATH, lesson.audioArPath)
+                    put(COL_DURATION_MS, lesson.durationMs)
+                    put("source_type", lesson.sourceType.name)
+                    put("remote_id", lesson.remoteId)
+                    put("available", if (lesson.isAvailable) 1 else 0)
+                    put("clip_start_ms", lesson.clipStartMs)
+                    if (lesson.clipEndMs != null) put("clip_end_ms", lesson.clipEndMs) else putNull("clip_end_ms")
+                }
+                if (course.sourceType == SourceType.YOUTUBE) {
+                    upsertRemoteLessonPreservingOfflineMedia(db, lessonValues)
+                } else {
+                    upsert(db, TABLE_LESSONS, lessonValues)
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged()
+    }
 }

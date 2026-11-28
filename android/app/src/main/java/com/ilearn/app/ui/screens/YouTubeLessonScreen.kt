@@ -297,13 +297,41 @@ fun YouTubeLessonScreen(
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(16.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
-                                text = "هذا الفيديو غير متاح للتشغيل المدمج داخل التطبيق. ملاحظاتك وتقدّمك محفوظان.",
+                                text = if (lesson.canAccessRemoteVideo) {
+                                    "التضمين المباشر معطّل من المنشئ. يمكنك تحميل الفيديو أوفلاين (360p) ومشاهدته داخل التطبيق أو فتحه في يوتيوب."
+                                } else {
+                                    "هذا الفيديو غير متاح للتشغيل المدمج داخل التطبيق. ملاحظاتك وتقدّمك محفوظان."
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 modifier = Modifier.weight(1f)
                             )
+                            if (lesson.canAccessRemoteVideo) {
+                                if (downloadState != null) {
+                                    IconButton(
+                                        onClick = onCancelDownload,
+                                        modifier = Modifier.size(48.dp).semantics { contentDescription = "إلغاء التحميل" }
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            CircularProgressIndicator(
+                                                progress = { downloadState.progress.coerceIn(0f, 1f) },
+                                                strokeWidth = 2.5.dp,
+                                                modifier = Modifier.size(28.dp)
+                                            )
+                                            Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+                                } else {
+                                    FilledTonalIconButton(
+                                        onClick = onDownloadOffline,
+                                        modifier = Modifier.size(48.dp).semantics { contentDescription = "تحميل أوفلاين 360p" }
+                                    ) {
+                                        Icon(Icons.Default.DownloadForOffline, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                            }
                             if (lesson.remoteId != null) {
                                 OutlinedIconButton(
                                     onClick = ::openExternalYouTube,
@@ -333,7 +361,7 @@ fun YouTubeLessonScreen(
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
                                     text = err,
@@ -346,6 +374,14 @@ fun YouTubeLessonScreen(
                                     modifier = Modifier.size(44.dp).semantics { contentDescription = "إعادة المحاولة" }
                                 ) {
                                     Icon(Icons.Default.Refresh, contentDescription = null)
+                                }
+                                if (lesson.canAccessRemoteVideo && downloadState == null) {
+                                    FilledTonalIconButton(
+                                        onClick = onDownloadOffline,
+                                        modifier = Modifier.size(44.dp).semantics { contentDescription = "تحميل أوفلاين 360p" }
+                                    ) {
+                                        Icon(Icons.Default.DownloadForOffline, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    }
                                 }
                                 if (lesson.remoteId != null) {
                                     OutlinedIconButton(
@@ -402,7 +438,7 @@ fun YouTubeLessonScreen(
                                 }
 
                                 val canTranslateAr = hasConfiguredAi && !lesson.hasArabicSubtitles &&
-                                    (lesson.hasEnglishSubtitles || (lesson.isAvailable && !lesson.remoteId.isNullOrBlank()))
+                                    (lesson.hasEnglishSubtitles || lesson.canAccessRemoteVideo)
                                 if (canTranslateAr) {
                                     if (translationState != null) {
                                         IconButton(
@@ -428,7 +464,7 @@ fun YouTubeLessonScreen(
                                     }
                                 }
 
-                                if (lesson.isAvailable && lesson.remoteId != null) {
+                                if (lesson.canAccessRemoteVideo) {
                                     if (downloadState != null) {
                                         IconButton(
                                             onClick = onCancelDownload,

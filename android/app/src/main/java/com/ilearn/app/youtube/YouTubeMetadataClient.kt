@@ -99,7 +99,7 @@ class YouTubeMetadataClient(private val context: android.content.Context) {
         val idsNeedingAuto = distinctIds.filter { id ->
             val info = rawMap[id] ?: return@filter false
             val descChapters = YouTubeChapterParser.parseChaptersFromDescription(info.third.second, info.first)
-            descChapters.size < 2 && info.second && fetchAutoChaptersWhenMissing
+            descChapters.size < 2 && fetchAutoChaptersWhenMissing
         }.take(autoChapterCap)
         val autoTargetSet = idsNeedingAuto.toSet()
 
@@ -248,9 +248,11 @@ class YouTubeMetadataClient(private val context: android.content.Context) {
                         val video = item.optJSONObject("contentDetails")?.optString("videoId").orEmpty()
                         val lessonTitle = snippet.getString("title")
                         require(lessonTitle.length <= 1000)
+                        val isDeletedOrPrivate = lessonTitle in setOf("Deleted video", "Private video")
+                        val validRemoteId = video.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) && !isDeletedOrPrivate }
                         rawLessons.add(Lesson("${course.id}:$itemId", course.id, snippet.getInt("position") + 1, lessonTitle, "",
-                            sourceType = SourceType.YOUTUBE, remoteId = video.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) },
-                            isAvailable = video.length == 11 && lessonTitle !in setOf("Deleted video", "Private video")))
+                            sourceType = SourceType.YOUTUBE, remoteId = validRemoteId,
+                            isAvailable = validRemoteId != null))
                     }
                     require(rawLessons.size <= 10000) { "Playlist exceeds 10,000 items" }
                     page = result.optString("nextPageToken")
@@ -260,7 +262,7 @@ class YouTubeMetadataClient(private val context: android.content.Context) {
                 onProgress?.invoke("جاري جلب تفاصيل ${rawLessons.size} درساً واكتشاف الفصول…")
                 val baseLessons = rawLessons.distinctBy { it.id }
                 val details = fetchVideoDetailsAndChapters(
-                    videoIds = baseLessons.filter { it.isAvailable }.mapNotNull { it.remoteId },
+                    videoIds = baseLessons.mapNotNull { it.remoteId },
                     apiKey = apiKey,
                     fetchAutoChaptersWhenMissing = true,
                     autoChapterCap = 30,
@@ -271,8 +273,9 @@ class YouTubeMetadataClient(private val context: android.content.Context) {
                     val info = lesson.remoteId?.let { details[it] }
                     lesson.copy(
                         orderIndex = idx + 1,
+                        remoteId = if (info != null) lesson.remoteId else null,
                         durationMs = info?.durationMs ?: 0L,
-                        isAvailable = lesson.isAvailable && info?.embeddable == true
+                        isAvailable = info?.embeddable == true && lesson.isAvailable
                     )
                 }
 
@@ -281,7 +284,7 @@ class YouTubeMetadataClient(private val context: android.content.Context) {
                 val expanded = mutableListOf<Lesson>()
                 for (base in unexpanded) {
                     val info = base.remoteId?.let { details[it] }
-                    val chapters = if (base.isAvailable) info?.chapters.orEmpty() else emptyList()
+                    val chapters = if (base.canAccessRemoteVideo) info?.chapters.orEmpty() else emptyList()
                     if (chapters.size >= 2) {
                         splitVideosCount++
                         expandedChaptersCount += chapters.size

@@ -232,7 +232,7 @@ class CourseRepository(
         try {
             require(course.sourceType == SourceType.YOUTUBE) { "الميزة متاحة لدروس يوتيوب فقط" }
             val candidates = lessons.filter {
-                !it.isChapterClip && it.isAvailable && !it.remoteId.isNullOrBlank() && !it.hasOfflineVideo
+                !it.isChapterClip && it.canAccessRemoteVideo && !it.hasOfflineVideo
             }
             if (candidates.isEmpty()) return@withContext Result.success(0 to 0)
 
@@ -249,24 +249,21 @@ class CourseRepository(
             val expanded = mutableListOf<Lesson>()
             for (lesson in lessons.sortedBy { it.orderIndex }) {
                 val info = lesson.remoteId?.let { details[it] }
-                val canSplit = !lesson.isChapterClip && lesson.isAvailable && !lesson.hasOfflineVideo
+                val canSplit = !lesson.isChapterClip && lesson.canAccessRemoteVideo && !lesson.hasOfflineVideo
                 val chapters = if (canSplit) info?.chapters.orEmpty() else emptyList()
                 if (chapters.size >= 2) {
                     splitVideosCount++
                     chaptersCreatedCount += chapters.size
-                    val cleanParent = lesson.title.replace(Regex("^\\d+\\s*[-–.]\\s*"), "").trim().ifBlank { lesson.title }
-                    for (ch in chapters) {
-                        expanded.add(
-                            lesson.copy(
-                                id = "${lesson.id}:ch_${ch.startMs}",
-                                orderIndex = expanded.size + 1,
-                                title = "$cleanParent — ${ch.title}".take(200),
-                                durationMs = (ch.endMs - ch.startMs).coerceAtLeast(0L),
-                                clipStartMs = ch.startMs,
-                                clipEndMs = ch.endMs
-                            )
+                    val prefixParent = course.remoteId?.startsWith("video_") != true
+                    expanded.addAll(
+                        buildChapterLessonsForParent(
+                            parentTemplate = lesson,
+                            parentKey = lesson.id.substringBefore(":ch_"),
+                            prefixParentTitle = prefixParent,
+                            chapters = chapters,
+                            startingOrder = expanded.size + 1
                         )
-                    }
+                    )
                 } else {
                     expanded.add(lesson.copy(orderIndex = expanded.size + 1))
                 }
@@ -284,6 +281,232 @@ class CourseRepository(
             throw e
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    /**
+     * Re-chapters a specific video group (`parentGroupKey = lesson.id.substringBefore(":ch_")`)
+     * from its full video transcript using the configured AI provider, replacing outdated or
+     * broken/unaligned chapters while preserving all other course lessons.
+     */
+    suspend fun aiRechapterVideoGroup(
+        course: Course,
+        allLessons: List<Lesson>,
+        parentGroupKey: String
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        try {
+            require(course.sourceType == SourceType.YOUTUBE) { "الميزة متاحة لدروس يوتيوب فقط" }
+            val profile = providerProfiles.active() ?: error("أضف مزوّد ذكاء اصطناعي من الإعدادات أولاً")
+            val apiKey = providerProfiles.key(profile).orEmpty().takeIf { it.isNotBlank() }
+                ?: error("أدخل مفتاح API للمزوّد النشط من الإعدادات أولاً")
+
+            val sorted = allLessons.sortedBy { it.orderIndex }
+            val groupLessons = sorted.filter { it.id.substringBefore(":ch_") == parentGroupKey }
+            require(groupLessons.isNotEmpty()) { "لم يُعثر على الفيديو المحدّد داخل الكورس" }
+            val template = groupLessons.firstOrNull { !it.isChapterClip } ?: groupLessons.first()
+            require(template.canAccessRemoteVideo) { "هذا الفيديو غير متاح لاستخراج الفصول" }
+            val videoId = template.remoteId ?: error("معرّف الفيديو غير متاح")
+
+            val totalDurationMs = computeGroupTotalDurationMs(groupLessons)
+            val fullTranscript = findFullTranscriptForGroup(groupLessons)
+            val cleanTitle = template.title.replace(Regex("^\\d+\\s*[-–.]\\s*"), "").trim().ifBlank { template.title }
+
+            val generated = com.ilearn.app.tutor.AiChapterGenerator.generateChaptersForVideo(
+                videoId = videoId,
+                videoTitle = cleanTitle,
+                videoDurationMs = totalDurationMs,
+                profile = profile,
+                apiKey = apiKey,
+                existingTranscriptText = fullTranscript?.first,
+                existingTranscriptExt = fullTranscript?.second
+            )
+
+            val prefixParent = course.remoteId?.startsWith("video_") != true
+            val replacementChapters = buildChapterLessonsForParent(
+                parentTemplate = template.copy(videoPath = ""),
+                parentKey = parentGroupKey,
+                prefixParentTitle = prefixParent,
+                chapters = generated.chapters,
+                startingOrder = 1
+            )
+
+            val newIds = replacementChapters.map { it.id }.toSet()
+            val superseded = groupLessons.filter { it.id !in newIds }
+            cleanupSupersededOfflineFiles(course.id, superseded)
+
+            val rebuilt = mutableListOf<Lesson>()
+            var inserted = false
+            for (item in sorted) {
+                if (item.id.substringBefore(":ch_") == parentGroupKey) {
+                    if (!inserted) {
+                        rebuilt.addAll(replacementChapters)
+                        inserted = true
+                    }
+                } else {
+                    rebuilt.add(item)
+                }
+            }
+            val finalLessons = rebuilt.mapIndexed { idx, l -> l.copy(orderIndex = idx + 1) }
+
+            dbHelper.replaceCourseLessonsSafely(
+                course = course.copy(lastSyncedAt = System.currentTimeMillis()),
+                supersededIds = groupLessons.map { it.id }.toSet(),
+                updatedLessons = finalLessons
+            )
+            refreshData()
+            Result.success(replacementChapters.size)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Generates topic chapters via AI for all unsplit online YouTube lessons in a course.
+     */
+    suspend fun aiSplitUnsplitLessonsInCourse(
+        course: Course,
+        allLessons: List<Lesson>
+    ): Result<Pair<Int, Int>> = withContext(Dispatchers.IO) {
+        try {
+            require(course.sourceType == SourceType.YOUTUBE) { "الميزة متاحة لدروس يوتيوب فقط" }
+            val profile = providerProfiles.active() ?: error("أضف مزوّد ذكاء اصطناعي من الإعدادات أولاً")
+            val apiKey = providerProfiles.key(profile).orEmpty().takeIf { it.isNotBlank() }
+                ?: error("أدخل مفتاح API للمزوّد النشط من الإعدادات أولاً")
+
+            val sorted = allLessons.sortedBy { it.orderIndex }
+            val candidates = sorted.filter { !it.isChapterClip && it.canAccessRemoteVideo && !it.hasOfflineVideo }
+            if (candidates.isEmpty()) return@withContext Result.success(0 to 0)
+
+            var splitVideos = 0
+            var totalChapters = 0
+            var firstFailure: Throwable? = null
+            val supersededIds = mutableSetOf<String>()
+            val rebuilt = mutableListOf<Lesson>()
+            val prefixParent = course.remoteId?.startsWith("video_") != true
+
+            for (lesson in sorted) {
+                val eligible = !lesson.isChapterClip && lesson.canAccessRemoteVideo && !lesson.hasOfflineVideo
+                val videoId = lesson.remoteId
+                if (!eligible || videoId == null) {
+                    rebuilt.add(lesson)
+                    continue
+                }
+                val localTranscript = findFullTranscriptForGroup(listOf(lesson))
+                val generated = runCatching {
+                    com.ilearn.app.tutor.AiChapterGenerator.generateChaptersForVideo(
+                        videoId = videoId,
+                        videoTitle = lesson.title,
+                        videoDurationMs = lesson.durationMs,
+                        profile = profile,
+                        apiKey = apiKey,
+                        existingTranscriptText = localTranscript?.first,
+                        existingTranscriptExt = localTranscript?.second
+                    )
+                }.onFailure { if (firstFailure == null) firstFailure = it }.getOrNull()
+
+                if (generated != null && generated.chapters.size >= 2) {
+                    splitVideos++
+                    totalChapters += generated.chapters.size
+                    supersededIds.add(lesson.id)
+                    rebuilt.addAll(
+                        buildChapterLessonsForParent(
+                            parentTemplate = lesson.copy(videoPath = ""),
+                            parentKey = lesson.id.substringBefore(":ch_"),
+                            prefixParentTitle = prefixParent,
+                            chapters = generated.chapters,
+                            startingOrder = 1
+                        )
+                    )
+                } else {
+                    rebuilt.add(lesson)
+                }
+            }
+
+            if (splitVideos > 0) {
+                val finalLessons = rebuilt.mapIndexed { idx, l -> l.copy(orderIndex = idx + 1) }
+                dbHelper.replaceCourseLessonsSafely(
+                    course = course.copy(lastSyncedAt = System.currentTimeMillis()),
+                    supersededIds = supersededIds,
+                    updatedLessons = finalLessons
+                )
+                refreshData()
+                Result.success(splitVideos to totalChapters)
+            } else if (firstFailure != null) {
+                Result.failure(firstFailure!!)
+            } else {
+                Result.success(0 to 0)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun buildChapterLessonsForParent(
+        parentTemplate: Lesson,
+        parentKey: String,
+        prefixParentTitle: Boolean,
+        chapters: List<com.ilearn.app.youtube.VideoChapter>,
+        startingOrder: Int
+    ): List<Lesson> {
+        val cleanParent = parentTemplate.title.replace(Regex("^\\d+\\s*[-–.]\\s*"), "").trim().ifBlank { parentTemplate.title }
+        return chapters.mapIndexed { idx, ch ->
+            val title = if (prefixParentTitle) {
+                "$cleanParent — ${ch.title}".take(200)
+            } else {
+                ch.title.take(200)
+            }
+            parentTemplate.copy(
+                id = "$parentKey:ch_${ch.startMs}",
+                orderIndex = startingOrder + idx,
+                title = title,
+                videoPath = "",
+                subArPath = null,
+                subEnPath = null,
+                audioArPath = null,
+                durationMs = (ch.endMs - ch.startMs).coerceAtLeast(0L),
+                clipStartMs = ch.startMs,
+                clipEndMs = ch.endMs
+            )
+        }
+    }
+
+    private fun computeGroupTotalDurationMs(groupLessons: List<Lesson>): Long {
+        val unsplit = groupLessons.firstOrNull { !it.isChapterClip && it.durationMs > 0L }
+        if (unsplit != null) return unsplit.durationMs
+        val maxEnd = groupLessons.mapNotNull { it.clipEndMs }.maxOrNull() ?: 0L
+        return if (maxEnd > 0L) maxEnd else groupLessons.sumOf { it.durationMs.coerceAtLeast(0L) }
+    }
+
+    private suspend fun findFullTranscriptForGroup(groupLessons: List<Lesson>): Pair<String, String>? {
+        val unsplit = groupLessons.firstOrNull { !it.isChapterClip } ?: return null
+        val enFile = unsplit.subEnPath?.let(::File)?.takeIf { it.isFile && it.length() in 1L..1_000_000L }
+        if (enFile != null) {
+            return enFile.readText(Charsets.UTF_8) to enFile.extension.ifBlank { "vtt" }
+        }
+        val arFile = unsplit.subArPath?.let(::File)?.takeIf { it.isFile && it.length() in 1L..1_000_000L }
+        if (arFile != null) {
+            return arFile.readText(Charsets.UTF_8) to arFile.extension.ifBlank { "vtt" }
+        }
+        return LessonSourceStore(context).exportSource(unsplit)
+    }
+
+    private fun cleanupSupersededOfflineFiles(courseId: String, superseded: List<Lesson>) {
+        val root = YouTubeOfflineDownloader.coursesRootDir(context).canonicalFile
+        val courseDir = YouTubeOfflineDownloader.courseDirFor(root, courseId).canonicalFile
+        if (!courseDir.path.startsWith(root.path + File.separator)) return
+        for (old in superseded) {
+            listOfNotNull(old.videoPath.takeIf { it.isNotBlank() }, old.subArPath, old.subEnPath, old.audioArPath).forEach { path ->
+                runCatching {
+                    val file = File(path).canonicalFile
+                    if (file.path.startsWith(courseDir.path + File.separator) && file.isFile) {
+                        file.delete()
+                    }
+                }
+            }
         }
     }
 

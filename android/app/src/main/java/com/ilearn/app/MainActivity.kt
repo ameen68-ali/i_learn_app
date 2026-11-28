@@ -219,6 +219,12 @@ class MainActivity : ComponentActivity() {
                                         onSplitPlaylistChapters = {
                                             repository.splitPlaylistLessonsIntoChapters(currentCourse, lessons)
                                         },
+                                        onAiSplitUnsplitLessons = {
+                                            repository.aiSplitUnsplitLessonsInCourse(currentCourse, lessons)
+                                        },
+                                        onAiRechapterVideoGroup = { parentKey ->
+                                            repository.aiRechapterVideoGroup(currentCourse, lessons, parentKey)
+                                        },
                                         onRefresh = { currentCourse.remoteId?.let { navController.navigate("youtube_import?playlist=$it") } },
                                         onBack = {
                                             playerController.pause()

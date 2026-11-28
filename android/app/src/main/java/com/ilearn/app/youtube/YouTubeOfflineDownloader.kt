@@ -69,7 +69,7 @@ class YouTubeOfflineDownloader(
 
     fun startChapteredCourseDownload(course: com.ilearn.app.data.Course, lessons: List<Lesson>) {
         val targets = lessons
-            .filter { it.sourceType == SourceType.YOUTUBE && it.isAvailable && !it.remoteId.isNullOrBlank() && !it.hasOfflineVideo }
+            .filter { it.canAccessRemoteVideo && !it.hasOfflineVideo }
             .sortedBy { it.orderIndex }
         val videoGroups = targets
             .mapNotNull { lesson ->
@@ -202,8 +202,8 @@ class YouTubeOfflineDownloader(
 
     fun startDownload(lesson: Lesson) {
         val videoId = lesson.remoteId
-        if (lesson.sourceType != SourceType.YOUTUBE || videoId.isNullOrBlank() || !videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) {
-            _errors.update { it + (lesson.id to "هذا الدرس لا يحتوي على معرف فيديو صالح") }
+        if (!lesson.canAccessRemoteVideo || videoId.isNullOrBlank()) {
+            _errors.update { it + (lesson.id to "هذا الدرس غير متاح للتحميل (محذوف أو خاص أو بحاجة لتحديث)") }
             return
         }
         if (activeJobs.containsKey(lesson.id) || activeCourseJobs.containsKey(lesson.courseId)) return
@@ -372,6 +372,7 @@ class YouTubeOfflineDownloader(
                 val startSec = formatYtdlpSec(clipStartMs)
                 val endSec = clipEndMs?.let { formatYtdlpSec(it) } ?: "inf"
                 addOption("--download-sections", "*$startSec-$endSec")
+                addOption("--force-keyframes-at-cuts")
             }
             addOption("-o", "${tempDir.absolutePath}/video.%(ext)s")
         }
@@ -394,11 +395,13 @@ class YouTubeOfflineDownloader(
     }
 
     private fun formatYtdlpSec(ms: Long): String {
-        val totalSecs = (ms / 1000L).coerceAtLeast(0L)
+        val safe = ms.coerceAtLeast(0L)
+        val totalSecs = safe / 1000L
+        val millis = safe % 1000L
         val hours = totalSecs / 3600L
         val mins = (totalSecs % 3600L) / 60L
         val secs = totalSecs % 60L
-        return String.format(Locale.US, "%02d:%02d:%02d", hours, mins, secs)
+        return String.format(Locale.US, "%02d:%02d:%02d.%03d", hours, mins, secs, millis)
     }
 
     private fun updateProgress(lessonId: String, progress: Float, stage: String, eta: Long) {

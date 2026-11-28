@@ -67,6 +67,12 @@ data class Lesson(
 
     val isChapterClip: Boolean
         get() = clipStartMs > 0L || (clipEndMs != null && clipEndMs > clipStartMs)
+
+    /** True when the remote YouTube video ID is valid and watchable/downloadable even if owner disabled inline embedding. */
+    val canAccessRemoteVideo: Boolean
+        get() = sourceType == SourceType.YOUTUBE &&
+            remoteId?.matches(Regex("[A-Za-z0-9_-]{11}")) == true &&
+            title !in setOf("Deleted video", "Private video", "YouTube lesson (refresh required)")
 }
 
 /**

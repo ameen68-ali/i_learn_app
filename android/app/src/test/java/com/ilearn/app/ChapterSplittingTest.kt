@@ -213,4 +213,83 @@ class ChapterSplittingTest {
         )
         assertEquals(listOf("youtube:video_x:ch_100000", "youtube:video_x:ch_0"), singleVideoReversed.map { it.id })
     }
+
+    @Test fun allowsDownloadingAndSplittingNonEmbeddableVideosWhileRejectingDeletedPrivateAndExpired() {
+        val nonEmbeddable = com.ilearn.app.data.Lesson(
+            id = "youtube:PL:it1",
+            courseId = "youtube:PL",
+            orderIndex = 1,
+            title = "Protected Lecture",
+            videoPath = "",
+            durationMs = 1_800_000L,
+            sourceType = com.ilearn.app.data.SourceType.YOUTUBE,
+            remoteId = "dQw4w9WgXcQ",
+            isAvailable = false
+        )
+        assertTrue(nonEmbeddable.canAccessRemoteVideo)
+
+        assertFalse(nonEmbeddable.copy(title = "Deleted video").canAccessRemoteVideo)
+        assertFalse(nonEmbeddable.copy(title = "Private video").canAccessRemoteVideo)
+        assertFalse(nonEmbeddable.copy(title = "YouTube lesson (refresh required)").canAccessRemoteVideo)
+        assertFalse(nonEmbeddable.copy(remoteId = null).canAccessRemoteVideo)
+        assertFalse(nonEmbeddable.copy(sourceType = com.ilearn.app.data.SourceType.LOCAL).canAccessRemoteVideo)
+    }
+
+    @Test fun buildsContinuousTimelineDigestAcrossFullLongLectureWithinBudget() {
+        val passages = (0..180).map { i ->
+            val start = i * 30_000L
+            com.ilearn.app.tutor.SourcePassage(
+                id = "c$i",
+                label = "cue",
+                text = "Topic segment number $i covering neural architectures and agent tooling.",
+                startMs = start,
+                endMs = start + 25_000L
+            )
+        }
+        val digest = com.ilearn.app.tutor.AiChapterGenerator.buildTimelineDigest(
+            passages = passages,
+            durationMs = 5_430_000L,
+            maxChars = 4_000
+        )
+        assertTrue(digest.length <= 4_000)
+        assertTrue(digest.contains("[00:00]"))
+        assertTrue(digest.contains("[1:2")) // Covers into the final hour (>1:20:00)
+    }
+
+    @Test fun parsesAiChaptersJsonSnapsToTranscriptCuesAndFiltersMicroChapters() {
+        val passages = listOf(
+            com.ilearn.app.tutor.SourcePassage("1", "c", "Intro", startMs = 0L, endMs = 5_000L),
+            com.ilearn.app.tutor.SourcePassage("2", "c", "Memory systems", startMs = 435_000L, endMs = 445_000L),
+            com.ilearn.app.tutor.SourcePassage("3", "c", "Short aside", startMs = 450_000L, endMs = 460_000L),
+            com.ilearn.app.tutor.SourcePassage("4", "c", "Tool execution", startMs = 1_210_000L, endMs = 1_220_000L)
+        )
+        val rawAiJson = """
+            ```json
+            {
+              "chapters": [
+                { "startTime": "00:00", "title": "Introduction & Goals" },
+                { "startTime": "07:19", "title": "Agent Memory Systems" },
+                { "startTime": "07:32", "title": "Brief Tangent" },
+                { "startTime": "20:05", "title": "Tool Execution & Sandboxes" }
+              ]
+            }
+            ```
+        """.trimIndent()
+
+        val chapters = com.ilearn.app.tutor.AiChapterGenerator.parseAiChaptersResponse(
+            rawResponse = rawAiJson,
+            passages = passages,
+            videoDurationMs = 2_400_000L
+        )
+        assertEquals(3, chapters.size)
+        assertEquals("Introduction & Goals", chapters[0].title)
+        assertEquals(0L, chapters[0].startMs)
+        // Snapped 07:19 (439s) -> 435s (07:15) actual cue boundary; 07:32 filtered as <45s micro-gap!
+        assertEquals("Agent Memory Systems", chapters[1].title)
+        assertEquals(435_000L, chapters[1].startMs)
+        assertEquals(1_210_000L, chapters[1].endMs)
+        assertEquals("Tool Execution & Sandboxes", chapters[2].title)
+        assertEquals(1_210_000L, chapters[2].startMs)
+        assertEquals(2_400_000L, chapters[2].endMs)
+    }
 }
