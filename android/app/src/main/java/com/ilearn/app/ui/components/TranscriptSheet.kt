@@ -8,7 +8,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Article
+import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -25,17 +25,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ilearn.app.data.Lesson
-import com.ilearn.app.tutor.LessonSourceStore
 import com.ilearn.app.tutor.SubtitleLine
 import com.ilearn.app.tutor.TranscriptParser
-import com.ilearn.app.ui.screens.formatTimeMs
+import com.ilearn.app.ui.util.formatTimeMs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
  * Interactive searchable transcript sheet synced with current playback position.
- * Works offline from lesson AR/EN files and cached YouTube transcripts.
+ * Works offline from lesson AR/EN files and repository-supplied YouTube/source transcripts.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -43,9 +42,9 @@ fun TranscriptSheet(
     lesson: Lesson,
     currentPositionMs: Long,
     onSeek: (Long) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onLoadTranscript: (suspend (Lesson) -> Pair<List<SubtitleLine>, List<SubtitleLine>>)? = null
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
     var arLines by remember(lesson.id, lesson.subArPath) { mutableStateOf<List<SubtitleLine>>(emptyList()) }
     var enLines by remember(lesson.id, lesson.subEnPath) { mutableStateOf<List<SubtitleLine>>(emptyList()) }
     var selectedLang by remember(lesson.id) { mutableStateOf("ar") }
@@ -53,54 +52,22 @@ fun TranscriptSheet(
     var loaded by remember(lesson.id) { mutableStateOf(false) }
 
     LaunchedEffect(lesson.id, lesson.subArPath, lesson.subEnPath) {
-        withContext(Dispatchers.IO) {
-            val ar = lesson.subArPath?.let(::File)?.takeIf { it.isFile }?.let { f ->
-                runCatching { TranscriptParser.parseLines(f.readText(), f.extension) }.getOrDefault(emptyList())
-            }.orEmpty()
-            val en = lesson.subEnPath?.let(::File)?.takeIf { it.isFile }?.let { f ->
-                runCatching { TranscriptParser.parseLines(f.readText(), f.extension) }.getOrDefault(emptyList())
-            }.orEmpty()
-            val fallback = if (ar.isEmpty() && en.isEmpty()) {
-                LessonSourceStore(context).exportSource(lesson)?.let { (ext, text) ->
-                    runCatching {
-                        TranscriptParser.parseLines(text, ext).ifEmpty {
-                            TranscriptParser.parse(text, ext).mapNotNull { p ->
-                                p.startMs?.let { s -> SubtitleLine(s, p.endMs ?: (s + 4000L), p.text) }
-                            }
-                        }
-                    }.getOrDefault(emptyList())
+        if (onLoadTranscript != null) {
+            val (loadedAr, loadedEn) = onLoadTranscript(lesson)
+            arLines = loadedAr
+            enLines = loadedEn
+        } else {
+            withContext(Dispatchers.IO) {
+                arLines = lesson.subArPath?.let(::File)?.takeIf { it.isFile }?.let { f ->
+                    runCatching { TranscriptParser.parseLines(f.readText(), f.extension) }.getOrDefault(emptyList())
                 }.orEmpty()
-            } else {
-                emptyList()
+                enLines = lesson.subEnPath?.let(::File)?.takeIf { it.isFile }?.let { f ->
+                    runCatching { TranscriptParser.parseLines(f.readText(), f.extension) }.getOrDefault(emptyList())
+                }.orEmpty()
             }
-
-            if (ar.isEmpty() && en.isEmpty() && fallback.isEmpty() &&
-                lesson.sourceType == com.ilearn.app.data.SourceType.YOUTUBE && !lesson.remoteId.isNullOrBlank()
-            ) {
-                val (rawAr, rawEn) = com.ilearn.app.youtube.YouTubeTranscriptClient().downloadPreferredTracksAsVtt(lesson.remoteId)
-                val slicedAr = rawAr?.let { vtt ->
-                    if (lesson.isChapterClip) {
-                        com.ilearn.app.youtube.YouTubeChapterParser.sliceAndRebaseVtt(vtt, lesson.clipStartMs, lesson.clipEndMs)
-                    } else vtt
-                }
-                val slicedEn = rawEn?.let { vtt ->
-                    if (lesson.isChapterClip) {
-                        com.ilearn.app.youtube.YouTubeChapterParser.sliceAndRebaseVtt(vtt, lesson.clipStartMs, lesson.clipEndMs)
-                    } else vtt
-                }
-                arLines = slicedAr?.let { runCatching { TranscriptParser.parseLines(it, "vtt") }.getOrDefault(emptyList()) }.orEmpty()
-                enLines = slicedEn?.let { runCatching { TranscriptParser.parseLines(it, "vtt") }.getOrDefault(emptyList()) }.orEmpty()
-                val preferredRaw = slicedAr ?: slicedEn
-                if (!preferredRaw.isNullOrBlank()) {
-                    runCatching { LessonSourceStore(context).saveTranscript(lesson, preferredRaw, "vtt", "YouTube captions") }
-                }
-            } else {
-                arLines = ar
-                enLines = if (en.isNotEmpty()) en else fallback
-            }
-            selectedLang = if (arLines.isNotEmpty()) "ar" else "en"
-            loaded = true
         }
+        selectedLang = if (arLines.isNotEmpty()) "ar" else "en"
+        loaded = true
     }
 
     val activeSource = remember(selectedLang, arLines, enLines) {
@@ -148,7 +115,7 @@ fun TranscriptSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Icon(Icons.Default.Article, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.AutoMirrored.Filled.Article, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Text(
                         text = "النص التفاعلي للدرس",
                         style = MaterialTheme.typography.titleMedium,
@@ -206,7 +173,7 @@ fun TranscriptSheet(
                 }
                 activeSource.isEmpty() -> {
                     ContextualEmptyState(
-                        icon = Icons.Default.Article,
+                        icon = Icons.AutoMirrored.Filled.Article,
                         title = "لا يوجد نص موقّت لهذا الدرس",
                         description = "حمّل أو أرفق ترجمة للدرس من المعلّم الذكي أو أعد التحميل ليظهر النص التفاعلي هنا."
                     )

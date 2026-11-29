@@ -28,7 +28,7 @@ data class YouTubeCaptionTrack(
  * Fetches public YouTube caption tracks via Innertube player metadata and converts them into
  * clean timestamped WebVTT so they plug directly into [com.ilearn.app.tutor.TranscriptParser].
  */
-class YouTubeTranscriptClient(baseClient: OkHttpClient = sharedClient) {
+class YouTubeTranscriptClient(baseClient: OkHttpClient = com.ilearn.app.net.NetworkClient.sharedOkHttp) {
     private val client = baseClient.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
@@ -209,7 +209,6 @@ class YouTubeTranscriptClient(baseClient: OkHttpClient = sharedClient) {
     }
 
     companion object {
-        private val sharedClient = OkHttpClient()
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         private const val ANDROID_UA = "com.google.android.youtube/20.10.38 (Linux; U; Android 14)"

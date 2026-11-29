@@ -27,6 +27,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ilearn.app.tutor.*
+import com.ilearn.app.ui.util.findActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 

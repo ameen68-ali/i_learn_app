@@ -22,7 +22,7 @@ class CourseDatabaseHelper(context: Context, databaseName: String = DATABASE_NAM
 
     companion object {
         private const val DATABASE_NAME = "ilearn.db"
-        private const val DATABASE_VERSION = 6
+        private const val DATABASE_VERSION = 7
 
         // Tables
         private const val TABLE_COURSES = "courses"
@@ -121,6 +121,7 @@ class CourseDatabaseHelper(context: Context, databaseName: String = DATABASE_NAM
         addSourceColumns(db)
         addClipColumns(db)
         createStudyPackTables(db)
+        createIndexes(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -142,13 +143,13 @@ class CourseDatabaseHelper(context: Context, databaseName: String = DATABASE_NAM
             """)
         }
 
-        if (oldVersion < 4) addSourceColumns(db)
-
         if (oldVersion < 3) {
             try {
                 db.execSQL("ALTER TABLE $TABLE_LESSONS ADD COLUMN $COL_AUDIO_AR_PATH TEXT")
             } catch (_: Exception) {}
         }
+
+        if (oldVersion < 4) addSourceColumns(db)
 
         if (oldVersion < 5) {
             createStudyPackTables(db)
@@ -157,6 +158,19 @@ class CourseDatabaseHelper(context: Context, databaseName: String = DATABASE_NAM
         if (oldVersion < 6) {
             addClipColumns(db)
         }
+
+        if (oldVersion < 7) {
+            createIndexes(db)
+        }
+    }
+
+    private fun createIndexes(db: SQLiteDatabase) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_lessons_course_order ON $TABLE_LESSONS($COL_COURSE_ID, $COL_ORDER_INDEX)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_progress_course ON $TABLE_PROGRESS($COL_COURSE_ID)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_progress_last_watched ON $TABLE_PROGRESS($COL_LAST_WATCHED_TIMESTAMP)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_notes_lesson_ts ON $TABLE_NOTES($COL_LESSON_ID, $COL_NOTE_TIMESTAMP_MS)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_flashcards_due ON $TABLE_FLASHCARDS(due_at)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_flashcards_lesson ON $TABLE_FLASHCARDS($COL_LESSON_ID)")
     }
 
     private fun createStudyPackTables(db: SQLiteDatabase) {
@@ -249,6 +263,7 @@ class CourseDatabaseHelper(context: Context, databaseName: String = DATABASE_NAM
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.setForeignKeyConstraintsEnabled(true)
+        db.enableWriteAheadLogging()
     }
 
     suspend fun insertCourseWithLessons(course: Course, lessons: List<Lesson>) = withContext(Dispatchers.IO) {
@@ -932,7 +947,7 @@ class CourseDatabaseHelper(context: Context, databaseName: String = DATABASE_NAM
         flashcards: List<Flashcard>
     ) = withContext(Dispatchers.IO) {
         val db = writableDatabase
-        val quizJson = com.ilearn.app.tutor.StudyPackGenerator.serializeQuizJson(pack.quizQuestions)
+        val quizJson = QuizJsonCodec.serialize(pack.quizQuestions)
         db.beginTransaction()
         try {
             val packValues = ContentValues().apply {
@@ -978,7 +993,7 @@ class CourseDatabaseHelper(context: Context, databaseName: String = DATABASE_NAM
                 lessonId = cursor.getString(0),
                 courseId = cursor.getString(1),
                 summaryMarkdown = cursor.getString(2),
-                quizQuestions = com.ilearn.app.tutor.StudyPackGenerator.parseQuizJson(cursor.getString(3)),
+                quizQuestions = QuizJsonCodec.parse(cursor.getString(3)),
                 createdAt = cursor.getLong(4)
             )
         }
@@ -1013,7 +1028,7 @@ class CourseDatabaseHelper(context: Context, databaseName: String = DATABASE_NAM
             "SELECT $COL_ID, $COL_LESSON_ID, $COL_COURSE_ID, front, back, timestamp_ms, repetitions, interval_days, ease_factor, due_at FROM $TABLE_FLASHCARDS WHERE $COL_ID = ?",
             arrayOf(cardId)
         ).firstOrNull() ?: return@withContext
-        val updated = com.ilearn.app.tutor.SpacedRepetition.review(existing, quality, nowMs)
+        val updated = applySm2Review(existing, quality, nowMs)
         val values = ContentValues().apply {
             put("repetitions", updated.repetitions)
             put("interval_days", updated.intervalDays)
@@ -1064,13 +1079,15 @@ class CourseDatabaseHelper(context: Context, databaseName: String = DATABASE_NAM
         notifyChanged()
     }
 
-    suspend fun reverseCourseLessonOrder(courseId: String) = withContext(Dispatchers.IO) {
+    suspend fun reverseCourseLessonOrder(
+        courseId: String,
+        reorder: (List<Lesson>) -> List<Lesson> = { list ->
+            list.reversed().mapIndexed { index, lesson -> lesson.copy(orderIndex = index + 1) }
+        }
+    ) = withContext(Dispatchers.IO) {
         val existing = getLessonsForCourse(courseId)
         if (existing.size < 2) return@withContext
-        val reordered = com.ilearn.app.youtube.YouTubeChapterParser.orderLessonsPreservingChapters(
-            lessons = existing,
-            reverseGroups = true
-        )
+        val reordered = reorder(existing)
         val db = writableDatabase
         db.beginTransaction()
         try {

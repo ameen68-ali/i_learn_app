@@ -1,7 +1,8 @@
-package com.ilearn.app.data
+package com.ilearn.app.repository
 
 import android.content.Context
 import android.net.Uri
+import com.ilearn.app.data.*
 import com.ilearn.app.importer.CourseArchiveExporter
 import com.ilearn.app.importer.CourseArchiveImporter
 import com.ilearn.app.importer.ImportState
@@ -194,6 +195,7 @@ class CourseRepository(
 
     fun startYouTubeLessonDownload(lesson: Lesson) {
         youtubeDownloader.startDownload(lesson)
+        com.ilearn.app.service.DownloadAndTranslationService.ensureRunning(context)
     }
 
     fun cancelYouTubeLessonDownload(lessonId: String) {
@@ -206,6 +208,7 @@ class CourseRepository(
 
     fun startChapteredCourseDownload(course: Course, lessons: List<Lesson>) {
         youtubeDownloader.startChapteredCourseDownload(course, lessons)
+        com.ilearn.app.service.DownloadAndTranslationService.ensureRunning(context)
     }
 
     fun cancelChapteredCourseDownload(courseId: String) {
@@ -217,7 +220,12 @@ class CourseRepository(
     }
 
     suspend fun reverseCourseOrder(courseId: String) {
-        dbHelper.reverseCourseLessonOrder(courseId)
+        dbHelper.reverseCourseLessonOrder(courseId) { existing ->
+            com.ilearn.app.youtube.YouTubeChapterParser.orderLessonsPreservingChapters(
+                lessons = existing,
+                reverseGroups = true
+            )
+        }
     }
 
     /**
@@ -534,12 +542,18 @@ class CourseRepository(
         _translatingLessons.update { it - lessonId }
     }
 
+    fun cancelAllBackgroundTasks() {
+        youtubeDownloader.cancelAllDownloads()
+        translationJobs.keys.toList().forEach(::cancelTranslation)
+    }
+
     fun startLessonArabicTranslation(lesson: Lesson) {
         if (translationJobs.containsKey(lesson.id)) return
         dismissTranslationError(lesson.id)
         _translatingLessons.update {
             it + (lesson.id to LessonDownloadState(lesson.id, 0f, "تجهيز الترجمة العربية بالذكاء الاصطناعي…"))
         }
+        com.ilearn.app.service.DownloadAndTranslationService.ensureRunning(context)
         val job = scope.launch {
             try {
                 translateLessonToArabicInternal(lesson) { progress, stage ->
@@ -777,6 +791,8 @@ class CourseRepository(
     }
 
     suspend fun deleteCourse(course: Course) = withContext(Dispatchers.IO) {
+        val lessonsToDelete = dbHelper.getLessonsForCourse(course.id)
+        LessonSourceStore(context).deleteLessons(lessonsToDelete)
         val root = (context.getExternalFilesDir(null)?.let { File(it, "courses") }
             ?: File(context.filesDir, "courses")).canonicalFile
         if (course.sourceType == SourceType.LOCAL) {
@@ -807,4 +823,110 @@ class CourseRepository(
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         context.cacheDir.deleteRecursively()
     }
+
+    suspend fun getYtdlpVersion(): String =
+        youtubeDownloader.getInstalledYtdlpVersionAsync()
+
+    suspend fun updateYtdlp(useNightly: Boolean = false): Result<Pair<String, String>> =
+        youtubeDownloader.updateYtdlpEngine(useNightly)
+
+    suspend fun saveYouTubeCourse(course: Course, lessons: List<Lesson>) {
+        val existing = courses.value.firstOrNull { it.id == course.id }
+        dbHelper.insertCourseWithLessons(
+            course.copy(dateAdded = existing?.dateAdded ?: course.dateAdded),
+            lessons
+        )
+        refreshData()
+    }
+
+    fun createTutorDataPort(): com.ilearn.app.tutor.TutorDataPort =
+        com.ilearn.app.tutor.DefaultTutorDataPort(
+            context = context,
+            sourceStore = LessonSourceStore(context),
+            transcriptClient = transcriptClient
+        )
+
+    suspend fun previewYouTubeUrl(
+        url: String,
+        apiKey: String,
+        preferPlaylistWhenBothPresent: Boolean,
+        onProgress: suspend (String) -> Unit
+    ): com.ilearn.app.youtube.PlaylistPreview =
+        com.ilearn.app.youtube.YouTubeMetadataClient(context).preview(
+            url = url,
+            apiKey = apiKey,
+            preferPlaylistWhenBothPresent = preferPlaylistWhenBothPresent,
+            onProgress = onProgress
+        )
+
+    suspend fun aiSplitSingleVideoPreview(
+        videoId: String,
+        videoTitle: String,
+        videoDurationMs: Long
+    ): com.ilearn.app.tutor.AiChapterResult {
+        val profile = providerProfiles.active()
+            ?: error("أضف مزوّد الذكاء الاصطناعي ومفتاح API من الإعدادات أولاً لتقسيم الفصول تلقائياً")
+        val aiKey = providerProfiles.key(profile).orEmpty()
+        require(aiKey.isNotBlank()) {
+            "أضف مزوّد الذكاء الاصطناعي ومفتاح API من الإعدادات أولاً لتقسيم الفصول تلقائياً"
+        }
+        return com.ilearn.app.tutor.AiChapterGenerator.generateChaptersForVideo(
+            videoId = videoId,
+            videoTitle = videoTitle,
+            videoDurationMs = videoDurationMs,
+            profile = profile,
+            apiKey = aiKey
+        )
+    }
+
+    suspend fun loadLessonTranscriptLines(
+        lesson: Lesson
+    ): Pair<List<com.ilearn.app.tutor.SubtitleLine>, List<com.ilearn.app.tutor.SubtitleLine>> =
+        withContext(Dispatchers.IO) {
+            val ar = lesson.subArPath?.let(::File)?.takeIf { it.isFile }?.let { f ->
+                runCatching { TranscriptParser.parseLines(f.readText(), f.extension) }.getOrDefault(emptyList())
+            }.orEmpty()
+            val en = lesson.subEnPath?.let(::File)?.takeIf { it.isFile }?.let { f ->
+                runCatching { TranscriptParser.parseLines(f.readText(), f.extension) }.getOrDefault(emptyList())
+            }.orEmpty()
+            val sourceStore = LessonSourceStore(context)
+            val fallback = if (ar.isEmpty() && en.isEmpty()) {
+                sourceStore.exportSource(lesson)?.let { (ext, text) ->
+                    runCatching {
+                        TranscriptParser.parseLines(text, ext).ifEmpty {
+                            TranscriptParser.parse(text, ext).mapNotNull { p ->
+                                p.startMs?.let { s -> com.ilearn.app.tutor.SubtitleLine(s, p.endMs ?: (s + 4000L), p.text) }
+                            }
+                        }
+                    }.getOrDefault(emptyList())
+                }.orEmpty()
+            } else {
+                emptyList()
+            }
+
+            if (ar.isEmpty() && en.isEmpty() && fallback.isEmpty() &&
+                lesson.sourceType == SourceType.YOUTUBE && !lesson.remoteId.isNullOrBlank()
+            ) {
+                val (rawAr, rawEn) = transcriptClient.downloadPreferredTracksAsVtt(lesson.remoteId)
+                val slicedAr = rawAr?.let { vtt ->
+                    if (lesson.isChapterClip) {
+                        com.ilearn.app.youtube.YouTubeChapterParser.sliceAndRebaseVtt(vtt, lesson.clipStartMs, lesson.clipEndMs)
+                    } else vtt
+                }
+                val slicedEn = rawEn?.let { vtt ->
+                    if (lesson.isChapterClip) {
+                        com.ilearn.app.youtube.YouTubeChapterParser.sliceAndRebaseVtt(vtt, lesson.clipStartMs, lesson.clipEndMs)
+                    } else vtt
+                }
+                val parsedAr = slicedAr?.let { runCatching { TranscriptParser.parseLines(it, "vtt") }.getOrDefault(emptyList()) }.orEmpty()
+                val parsedEn = slicedEn?.let { runCatching { TranscriptParser.parseLines(it, "vtt") }.getOrDefault(emptyList()) }.orEmpty()
+                val preferredRaw = slicedAr ?: slicedEn
+                if (!preferredRaw.isNullOrBlank()) {
+                    runCatching { sourceStore.saveTranscript(lesson, preferredRaw, "vtt", "YouTube captions") }
+                }
+                parsedAr to parsedEn
+            } else {
+                ar to (if (en.isNotEmpty()) en else fallback)
+            }
+        }
 }

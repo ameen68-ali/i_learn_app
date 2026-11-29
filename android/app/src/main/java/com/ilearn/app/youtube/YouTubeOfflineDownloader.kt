@@ -26,6 +26,7 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.ZipFile
 
 data class LessonDownloadState(
     val lessonId: String,
@@ -44,6 +45,7 @@ class YouTubeOfflineDownloader(
     private val initMutex = Mutex()
     @Volatile
     private var initialized = false
+    private val ytdlpUpdateLock = Any()
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val activeCourseJobs = ConcurrentHashMap<String, Job>()
 
@@ -200,6 +202,11 @@ class YouTubeOfflineDownloader(
         _courseDownloads.update { it - courseId }
     }
 
+    fun cancelAllDownloads() {
+        activeCourseJobs.keys.toList().forEach(::cancelCourseDownload)
+        activeJobs.keys.toList().forEach(::cancelDownload)
+    }
+
     fun startDownload(lesson: Lesson) {
         val videoId = lesson.remoteId
         if (!lesson.canAccessRemoteVideo || videoId.isNullOrBlank()) {
@@ -324,11 +331,131 @@ class YouTubeOfflineDownloader(
         if (initialized) return
         initMutex.withLock {
             if (!initialized) {
+                seedBundledYtdlpIfNeeded()
                 YoutubeDL.getInstance().init(appContext)
+                syncYtdlpPrefsIfNeeded()
                 FFmpeg.getInstance().init(appContext)
                 initialized = true
             }
         }
+    }
+
+    private fun syncYtdlpPrefsIfNeeded() {
+        val diskVersion = readVersionFromBinary(ytdlpBinaryFile()) ?: return
+        val cachedVersion = runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull()
+        val needsSync = cachedVersion.isNullOrBlank() ||
+            compareYtdlpVersions(cachedVersion, diskVersion) < 0
+        if (!needsSync) return
+        runCatching {
+            val helperClass = Class.forName("com.yausername.youtubedl_common.SharedPrefsHelper")
+            val updateMethod = helperClass.getMethod(
+                "update",
+                Context::class.java,
+                String::class.java,
+                String::class.java
+            )
+            updateMethod.invoke(null, appContext, "dlpVersion", diskVersion)
+            updateMethod.invoke(null, appContext, "dlpVersionName", "yt-dlp $diskVersion")
+        }
+    }
+
+    private fun ytdlpBinaryFile(): File =
+        File(
+            File(appContext.noBackupFilesDir, YoutubeDL.baseName),
+            "${YoutubeDL.ytdlpDirName}/${YoutubeDL.ytdlpBin}"
+        )
+
+    private fun seedBundledYtdlpIfNeeded() {
+        val binFile = ytdlpBinaryFile()
+        val prefs = appContext.getSharedPreferences(YTDLP_PREFS_NAME, Context.MODE_PRIVATE)
+        val seededVersion = prefs.getString(KEY_SEEDED_YTDLP_VERSION, null)
+        if (!binFile.exists()) {
+            // Fresh install: YoutubeDL.init() extracts R.raw.ytdlp automatically.
+            prefs.edit().putString(KEY_SEEDED_YTDLP_VERSION, BUNDLED_YTDLP_VERSION).apply()
+            return
+        }
+
+        val installedVersion = readVersionFromBinary(binFile)
+            ?: runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull()
+        if (!shouldUpgradeBundledYtdlp(installedVersion, seededVersion, BUNDLED_YTDLP_VERSION)) {
+            if (seededVersion != BUNDLED_YTDLP_VERSION && installedVersion == BUNDLED_YTDLP_VERSION) {
+                prefs.edit().putString(KEY_SEEDED_YTDLP_VERSION, BUNDLED_YTDLP_VERSION).apply()
+            }
+            return
+        }
+
+        runCatching {
+            val parent = binFile.parentFile ?: return@runCatching
+            if (!parent.exists()) parent.mkdirs()
+            val tmpFile = File(parent, "${binFile.name}.seed.tmp")
+            appContext.resources.openRawResource(com.ilearn.app.R.raw.ytdlp).use { input ->
+                tmpFile.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            tmpFile.setExecutable(true, false)
+            if (binFile.exists()) binFile.delete()
+            if (!tmpFile.renameTo(binFile)) {
+                tmpFile.copyTo(binFile, overwrite = true)
+                tmpFile.delete()
+            }
+            binFile.setExecutable(true, false)
+            prefs.edit().putString(KEY_SEEDED_YTDLP_VERSION, BUNDLED_YTDLP_VERSION).apply()
+        }
+    }
+
+    suspend fun getInstalledYtdlpVersionAsync(): String = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        getInstalledYtdlpVersion()
+    }
+
+    fun getInstalledYtdlpVersion(): String {
+        val diskVersion = readVersionFromBinary(ytdlpBinaryFile())
+        if (!diskVersion.isNullOrBlank()) return diskVersion
+        val cachedVersion = runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull()
+        return cachedVersion?.takeIf { it.isNotBlank() } ?: BUNDLED_YTDLP_VERSION
+    }
+
+    suspend fun updateYtdlpEngine(useNightly: Boolean = false): Result<Pair<String, String>> =
+        withContext(Dispatchers.IO) {
+            try {
+                ensureInitialized()
+                val channel = if (useNightly) {
+                    YoutubeDL.UpdateChannel._NIGHTLY
+                } else {
+                    YoutubeDL.UpdateChannel._STABLE
+                }
+                val channelLabel = if (useNightly) "Nightly" else "Stable"
+                val status = synchronized(ytdlpUpdateLock) {
+                    YoutubeDL.getInstance().updateYoutubeDL(appContext, channel)
+                }
+                val version = getInstalledYtdlpVersion()
+                val message = when (status) {
+                    YoutubeDL.UpdateStatus.DONE ->
+                        "تم تحديث محرّك التحميل ($channelLabel) بنجاح إلى الإصدار $version"
+                    YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE ->
+                        "محرّك التحميل على قناة $channelLabel محدّث بالفعل ($version)"
+                    else ->
+                        "تم التحقق من محرّك التحميل ($channelLabel) — الإصدار الحالي: $version"
+                }
+                Result.success(message to version)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    private fun updateWithStableThenNightly(): Boolean = synchronized(ytdlpUpdateLock) {
+        val stableStatus = runCatching {
+            YoutubeDL.getInstance().updateYoutubeDL(appContext, YoutubeDL.UpdateChannel._STABLE)
+        }.getOrNull()
+        if (stableStatus == YoutubeDL.UpdateStatus.DONE) return@synchronized true
+
+        val nightlyStatus = runCatching {
+            YoutubeDL.getInstance().updateYoutubeDL(appContext, YoutubeDL.UpdateChannel._NIGHTLY)
+        }.getOrNull()
+        nightlyStatus == YoutubeDL.UpdateStatus.DONE
     }
 
     private fun download360pWithRetry(
@@ -346,9 +473,7 @@ class YouTubeOfflineDownloader(
             throw e
         } catch (firstError: Exception) {
             onStage(0.01f, "تحديث محرّك التحميل وإعادة المحاولة…", -1L)
-            val updated = runCatching {
-                YoutubeDL.getInstance().updateYoutubeDL(appContext) == YoutubeDL.UpdateStatus.DONE
-            }.getOrDefault(false)
+            val updated = updateWithStableThenNightly()
             if (!updated) throw firstError
             tempDir.listFiles()?.forEach { it.deleteRecursively() }
             executeDownload(url, tempDir, procId, clipStartMs, clipEndMs, onStage)
@@ -457,5 +582,52 @@ class YouTubeOfflineDownloader(
                 .digest(lessonId.toByteArray(Charsets.UTF_8))
                 .take(8)
                 .joinToString("") { "%02x".format(it) }
+
+        internal const val BUNDLED_YTDLP_VERSION = "2026.11.23"
+        private const val YTDLP_PREFS_NAME = "ilearn_ytdlp_prefs"
+        private const val KEY_SEEDED_YTDLP_VERSION = "bundled_version"
+        private val YTDLP_VERSION_REGEX = Regex("""__version__\s*=\s*['"]([^'"]+)['"]""")
+
+        internal fun compareYtdlpVersions(left: String, right: String): Int {
+            val aParts = parseYtdlpVersionParts(left)
+            val bParts = parseYtdlpVersionParts(right)
+            val maxLen = maxOf(aParts.size, bParts.size)
+            for (i in 0 until maxLen) {
+                val a = aParts.getOrElse(i) { 0L }
+                val b = bParts.getOrElse(i) { 0L }
+                if (a != b) return a.compareTo(b)
+            }
+            return 0
+        }
+
+        private fun parseYtdlpVersionParts(version: String): List<Long> =
+            version.trim()
+                .split('.')
+                .mapNotNull { segment ->
+                    segment.takeWhile { it.isDigit() }.toLongOrNull()
+                }
+
+        internal fun shouldUpgradeBundledYtdlp(
+            installedVersion: String?,
+            seededVersion: String?,
+            bundledVersion: String = BUNDLED_YTDLP_VERSION
+        ): Boolean {
+            val normalizedInstalled = installedVersion?.trim()?.takeIf { it.isNotEmpty() }
+            if (normalizedInstalled != null && parseYtdlpVersionParts(normalizedInstalled).isNotEmpty()) {
+                return compareYtdlpVersions(normalizedInstalled, bundledVersion) < 0
+            }
+            return seededVersion != bundledVersion
+        }
+
+        internal fun readVersionFromBinary(file: File): String? {
+            if (!file.isFile) return null
+            return runCatching {
+                ZipFile(file).use { zip ->
+                    val entry = zip.getEntry("yt_dlp/version.py") ?: return@runCatching null
+                    val text = zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    YTDLP_VERSION_REGEX.find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+                }
+            }.getOrNull()
+        }
     }
 }

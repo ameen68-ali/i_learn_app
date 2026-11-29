@@ -43,7 +43,8 @@ android {
     }
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -121,7 +122,6 @@ dependencies {
     // Coroutines & Archive extraction (.rar & .zip)
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.github.junrar:junrar:7.5.5")
-    implementation("com.google.code.gson:gson:2.11.0")
 
     // Embedded yt-dlp + FFmpeg for offline YouTube lesson downloads
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")

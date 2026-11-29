@@ -291,4 +291,42 @@ class ChapterSplittingTest {
         assertEquals(1_210_000L, chapters[2].startMs)
         assertEquals(2_400_000L, chapters[2].endMs)
     }
+
+    @Test
+    fun shouldUpgradeBundledYtdlp_upgradesStaleAndNullButPreservesCurrentOrNewer() {
+        val downloader = com.ilearn.app.youtube.YouTubeOfflineDownloader
+        assertTrue(downloader.shouldUpgradeBundledYtdlp("2025.11.12", null, "2026.11.23"))
+        assertTrue(downloader.shouldUpgradeBundledYtdlp("2025.11.12", "2025.11.12", "2026.11.23"))
+        assertTrue(downloader.shouldUpgradeBundledYtdlp(null, null, "2026.11.23"))
+        assertFalse(downloader.shouldUpgradeBundledYtdlp(null, "2026.11.23", "2026.11.23"))
+        assertFalse(downloader.shouldUpgradeBundledYtdlp("2026.11.23", null, "2026.11.23"))
+        assertFalse(downloader.shouldUpgradeBundledYtdlp("2026.11.23", "2026.11.23", "2026.11.23"))
+        assertFalse(downloader.shouldUpgradeBundledYtdlp("2026.11.24", "2026.11.23", "2026.11.23"))
+        assertFalse(downloader.shouldUpgradeBundledYtdlp("2026.11.23.232853", "2026.11.23", "2026.11.23"))
+    }
+
+    @Test
+    fun readVersionFromBinary_readsZipimportVersionPastShebangHeader() {
+        val tmp = java.io.File.createTempFile("ytdlp_test", ".bin")
+        try {
+            val zipBytes = java.io.ByteArrayOutputStream().use { bos ->
+                java.util.zip.ZipOutputStream(bos).use { zos ->
+                    zos.putNextEntry(java.util.zip.ZipEntry("yt_dlp/version.py"))
+                    zos.write("__version__ = '2026.11.23'\n".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                bos.toByteArray()
+            }
+            tmp.outputStream().use { out ->
+                out.write("#!/usr/bin/env python3\n".toByteArray(Charsets.UTF_8))
+                out.write(zipBytes)
+            }
+            assertEquals(
+                "2026.11.23",
+                com.ilearn.app.youtube.YouTubeOfflineDownloader.readVersionFromBinary(tmp)
+            )
+        } finally {
+            tmp.delete()
+        }
+    }
 }

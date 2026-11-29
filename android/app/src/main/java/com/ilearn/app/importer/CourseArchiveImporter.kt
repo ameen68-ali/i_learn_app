@@ -43,7 +43,6 @@ class CourseArchiveImporter(
     suspend fun importArchive(archiveUri: Uri) = withContext(Dispatchers.IO) {
         val fileName = getFileNameFromUri(archiveUri) ?: "Course_${System.currentTimeMillis()}"
         val isRar = fileName.endsWith(".rar", ignoreCase = true)
-        val isZip = fileName.endsWith(".zip", ignoreCase = true)
 
         val cleanCourseTitle = fileName
             .replace(Regex("\\.(zip|rar)$", RegexOption.IGNORE_CASE), "")
@@ -139,7 +138,7 @@ class CourseArchiveImporter(
             var extractedCount = 0
 
             while (header != null) {
-                val entryName = if (header.isUnicode) header.fileNameW else header.fileNameString
+                val entryName = header.fileName ?: ""
                 val entryFile = File(destinationDir, entryName)
 
                 if (!entryFile.canonicalPath.startsWith(destinationDir.canonicalPath)) {

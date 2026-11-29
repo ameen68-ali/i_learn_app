@@ -29,19 +29,19 @@ data class PlaylistPreview(
     val splitPlaylistVideosCount: Int = 0
 )
 
-class YouTubeMetadataClient(private val context: android.content.Context) {
-    private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+class YouTubeMetadataClient(
+    private val context: android.content.Context,
+    baseClient: OkHttpClient = com.ilearn.app.net.NetworkClient.sharedOkHttp
+) {
+    private val client = baseClient.newBuilder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .callTimeout(30, TimeUnit.SECONDS).build()
 
     private suspend fun fetchYouTubeApi(apiKey: String, resource: String, params: Map<String, String>): JSONObject = coroutineScope {
         val endpoint = okhttp3.HttpUrl.Builder().scheme("https").host("www.googleapis.com").addPathSegments("youtube/v3/$resource")
         params.forEach { (k, v) -> endpoint.addQueryParameter(k, v) }
-        val pm = context.packageManager
-        val signatures = if (android.os.Build.VERSION.SDK_INT >= 28) {
-            pm.getPackageInfo(context.packageName, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES).signingInfo?.apkContentsSigners
-        } else pm.getPackageInfo(context.packageName, android.content.pm.PackageManager.GET_SIGNATURES).signatures
-        val fingerprint = signatures?.firstOrNull()?.let { signature ->
-            java.security.MessageDigest.getInstance("SHA-1").digest(signature.toByteArray()).joinToString("") { "%02X".format(it) }
+        val signatureBytes = appSigningCertificateBytes()
+        val fingerprint = signatureBytes?.let { raw ->
+            java.security.MessageDigest.getInstance("SHA-1").digest(raw).joinToString("") { "%02X".format(it) }
         } ?: error("Application signing identity is unavailable")
         val call = client.newCall(Request.Builder().url(endpoint.build()).header("X-Goog-Api-Key", apiKey)
             .header("X-Android-Package", context.packageName).header("X-Android-Cert", fingerprint).build())
@@ -55,6 +55,23 @@ class YouTubeMetadataClient(private val context: android.content.Context) {
                 JSONObject(buffer.readUtf8())
             }
         } finally { guard.cancelAndJoin() }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun appSigningCertificateBytes(): ByteArray? {
+        val pm = context.packageManager
+        val signatures = if (android.os.Build.VERSION.SDK_INT >= 28) {
+            pm.getPackageInfo(
+                context.packageName,
+                android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+            ).signingInfo?.apkContentsSigners
+        } else {
+            pm.getPackageInfo(
+                context.packageName,
+                android.content.pm.PackageManager.GET_SIGNATURES
+            ).signatures
+        }
+        return signatures?.firstOrNull()?.toByteArray()
     }
 
     /**

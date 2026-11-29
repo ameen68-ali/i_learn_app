@@ -193,6 +193,19 @@ class SourceDatabaseTest {
         assertTrue(helper.importProgressJson(backupJson))
 
         val restoredLessons = helper.getLessonsForCourse(course.id)
+        val indexNames = helper.readableDatabase.rawQuery(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'",
+            null
+        ).use { c ->
+            buildSet {
+                while (c.moveToNext()) add(c.getString(0))
+            }
+        }
+        assertTrue(indexNames.containsAll(setOf("idx_lessons_course_order", "idx_progress_course", "idx_progress_last_watched", "idx_notes_lesson_ts", "idx_flashcards_due", "idx_flashcards_lesson")))
+        val journalMode = helper.readableDatabase.rawQuery("PRAGMA journal_mode", null).use { c ->
+            if (c.moveToFirst()) c.getString(0).lowercase() else ""
+        }
+        assertEquals("wal", journalMode)
         assertEquals(2, restoredLessons.size)
         assertEquals(0L, restoredLessons[0].clipStartMs)
         assertEquals(600_000L, restoredLessons[0].clipEndMs)

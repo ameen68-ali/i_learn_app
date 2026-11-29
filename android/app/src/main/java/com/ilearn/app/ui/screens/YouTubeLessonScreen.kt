@@ -13,6 +13,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.automirrored.filled.NavigateBefore
 import androidx.compose.material.icons.automirrored.filled.NavigateNext
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -40,6 +41,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.ilearn.app.data.Lesson
 import com.ilearn.app.data.LessonNote
 import com.ilearn.app.tutor.ProviderProfileStore
+import com.ilearn.app.ui.components.KeepScreenAwake
+import com.ilearn.app.ui.components.shouldKeepScreenAwake
+import com.ilearn.app.ui.util.findActivity
+import com.ilearn.app.ui.util.formatTimeMs
 import com.ilearn.app.youtube.LessonDownloadState
 import com.ilearn.app.youtube.YouTubePlaybackSession
 import kotlinx.coroutines.delay
@@ -71,7 +76,9 @@ fun YouTubeLessonScreen(
     onDismissTranslationError: () -> Unit = {},
     initialSeekMs: Long = -1L,
     externalSeekRequest: Pair<Long, Long>? = null,
-    onStudyPack: () -> Unit = {}
+    onStudyPack: () -> Unit = {},
+    onLoadTranscript: (suspend (Lesson) -> Pair<List<com.ilearn.app.tutor.SubtitleLine>, List<com.ilearn.app.tutor.SubtitleLine>>)? = null,
+    tutorDataPort: com.ilearn.app.tutor.TutorDataPort? = null
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -140,6 +147,14 @@ fun YouTubeLessonScreen(
         }
     }
 
+    KeepScreenAwake(
+        enabled = shouldKeepScreenAwake(
+            isPlaying = state.playing,
+            isBuffering = state.buffering,
+            hasError = state.error != null || !lesson.isAvailable
+        )
+    )
+
     LaunchedEffect(fullscreen != null) {
         activity?.let { act ->
             val insetsController = WindowCompat.getInsetsController(act.window, act.window.decorView)
@@ -202,7 +217,7 @@ fun YouTubeLessonScreen(
                             modifier = Modifier.size(44.dp).semantics { contentDescription = "النص التفاعلي للدرس" }
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Article,
+                                imageVector = Icons.AutoMirrored.Filled.Article,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -661,7 +676,8 @@ fun YouTubeLessonScreen(
                 showTranscriptSheet = false
                 session.seekAndPlay(it)
             },
-            onDismiss = { showTranscriptSheet = false }
+            onDismiss = { showTranscriptSheet = false },
+            onLoadTranscript = onLoadTranscript
         )
     }
 
@@ -675,6 +691,7 @@ fun YouTubeLessonScreen(
             onTranslateToArabic = if (hasConfiguredAi && !lesson.hasArabicSubtitles) onTranslateToArabic else null,
             onCancelTranslation = onCancelTranslation,
             onDismissTranslationError = onDismissTranslationError,
+            dataPort = tutorDataPort,
             onSeek = { session.seekAndPlay(it); tutor = false },
             onSettings = onSettings,
             onClose = { tutor = false }

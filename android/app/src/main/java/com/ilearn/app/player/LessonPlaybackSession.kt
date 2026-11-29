@@ -3,8 +3,15 @@ package com.ilearn.app.player
 import com.ilearn.app.data.Lesson
 import kotlinx.coroutines.flow.StateFlow
 
-data class LessonPlaybackState(val lessonId: String = "", val ready: Boolean = false, val playing: Boolean = false,
-    val positionMs: Long = 0, val durationMs: Long = 0, val error: String? = null)
+data class LessonPlaybackState(
+    val lessonId: String = "",
+    val ready: Boolean = false,
+    val playing: Boolean = false,
+    val positionMs: Long = 0,
+    val durationMs: Long = 0,
+    val error: String? = null,
+    val buffering: Boolean = false
+)
 
 interface LessonPlaybackSession {
     val state: StateFlow<LessonPlaybackState>
@@ -24,8 +31,15 @@ class LocalPlaybackSession(private val controller: ILearnPlayerController, priva
     override fun sample() {
         if (controller.activeLessonId != lesson.id) return
         controller.updateProgressState()
-        mutable.value = LessonPlaybackState(lesson.id, controller.exoPlayer.playbackState == androidx.media3.common.Player.STATE_READY,
-            controller.exoPlayer.isPlaying, controller.exoPlayer.currentPosition.coerceAtLeast(0), controller.exoPlayer.duration.coerceAtLeast(0))
+        val playbackState = controller.exoPlayer.playbackState
+        mutable.value = LessonPlaybackState(
+            lessonId = lesson.id,
+            ready = playbackState == androidx.media3.common.Player.STATE_READY,
+            playing = controller.exoPlayer.isPlaying,
+            positionMs = controller.exoPlayer.currentPosition.coerceAtLeast(0),
+            durationMs = controller.exoPlayer.duration.coerceAtLeast(0),
+            buffering = playbackState == androidx.media3.common.Player.STATE_BUFFERING
+        )
     }
     override fun release() { pause() } // The Activity owns the shared native player.
 }

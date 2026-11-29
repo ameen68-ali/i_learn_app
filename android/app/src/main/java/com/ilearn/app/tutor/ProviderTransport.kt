@@ -151,8 +151,7 @@ object ProviderCodec {
     }
 }
 
-class ProviderTransport(client: OkHttpClient = sharedClient) {
-    companion object { private val sharedClient = OkHttpClient() }
+class ProviderTransport(client: OkHttpClient = com.ilearn.app.net.NetworkClient.sharedOkHttp) {
     private val client = client.newBuilder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).callTimeout(120, TimeUnit.SECONDS).build()
 

@@ -174,3 +174,76 @@ data class TranscriptSearchHit(
     val snippet: String,
     val timestampMs: Long
 )
+
+internal object QuizJsonCodec {
+    fun serialize(questions: List<QuizQuestion>): String {
+        val array = org.json.JSONArray()
+        questions.forEach { q ->
+            val obj = org.json.JSONObject()
+                .put("question", q.question)
+                .put("options", org.json.JSONArray(q.options))
+                .put("correctIndex", q.correctIndex)
+                .put("explanation", q.explanation)
+            if (q.timestampMs != null) obj.put("timestampMs", q.timestampMs)
+            array.put(obj)
+        }
+        return array.toString()
+    }
+
+    fun parse(rawJson: String): List<QuizQuestion> = runCatching {
+        parseArray(org.json.JSONArray(rawJson))
+    }.getOrDefault(emptyList())
+
+    fun parseArray(array: org.json.JSONArray): List<QuizQuestion> {
+        val list = mutableListOf<QuizQuestion>()
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val question = obj.optString("question").trim()
+            val optsJson = obj.optJSONArray("options") ?: continue
+            val options = (0 until optsJson.length())
+                .mapNotNull { idx -> optsJson.optString(idx)?.trim()?.takeIf { it.isNotEmpty() } }
+            if (question.isBlank() || options.size < 2) continue
+            val correctIdx = obj.optInt("correctIndex", 0).coerceIn(0, options.lastIndex)
+            val explanation = obj.optString("explanation").trim()
+            val ts = if (obj.has("timestampMs") && !obj.isNull("timestampMs")) {
+                obj.optLong("timestampMs", -1L).takeIf { it >= 0L }
+            } else null
+            list.add(QuizQuestion(question, options, correctIdx, explanation, ts))
+        }
+        return list
+    }
+}
+
+internal fun applySm2Review(card: Flashcard, quality: Int, nowMs: Long = System.currentTimeMillis()): Flashcard {
+    val q = quality.coerceIn(0, 5)
+    var reps = card.repetitions
+    var intervalDays: Int
+    var ease = card.easeFactor
+
+    if (q < 3) {
+        reps = 0
+        intervalDays = 1
+    } else {
+        intervalDays = when (reps) {
+            0 -> 1
+            1 -> 6
+            else -> kotlin.math.round(card.intervalDays.coerceAtLeast(1) * ease).toInt().coerceAtLeast(1)
+        }
+        if (q == 5 && reps == 0) {
+            intervalDays = 4
+        } else if (q == 5) {
+            intervalDays = kotlin.math.round(intervalDays * 1.3).toInt().coerceAtLeast(intervalDays + 1)
+        }
+        reps += 1
+    }
+
+    val delta = 0.1 - (5 - q) * (0.08 + (5 - q) * 0.02)
+    ease = (ease + delta).coerceAtLeast(1.3)
+    val dueOffsetMs = if (q < 3) 10L * 60_000L else intervalDays.toLong() * 86_400_000L
+    return card.copy(
+        repetitions = reps,
+        intervalDays = intervalDays,
+        easeFactor = ease,
+        dueAt = nowMs + dueOffsetMs
+    )
+}

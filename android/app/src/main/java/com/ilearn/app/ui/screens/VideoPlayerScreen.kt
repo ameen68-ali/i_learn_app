@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -65,27 +66,15 @@ import com.ilearn.app.player.SubtitleSize
 import com.ilearn.app.ui.components.ContextualEmptyState
 import com.ilearn.app.ui.components.FileUploadBottomSheet
 import com.ilearn.app.ui.components.GestureTutorialOverlay
+import com.ilearn.app.ui.components.KeepScreenAwake
+import com.ilearn.app.ui.components.shouldKeepScreenAwake
+import com.ilearn.app.ui.util.findActivity
+import com.ilearn.app.ui.util.formatTimeMs
 import com.ilearn.app.utils.AudioExtractorHelper
 import com.ilearn.app.youtube.LessonDownloadState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
-
-fun Context.findActivity(): Activity? {
-    var ctx = this
-    while (ctx is ContextWrapper) {
-        if (ctx is Activity) return ctx
-        ctx = ctx.baseContext
-    }
-    return null
-}
-
-fun formatTimeMs(timeMs: Long): String {
-    val totalSecs = (timeMs / 1000).coerceAtLeast(0)
-    val mins = totalSecs / 60
-    val secs = totalSecs % 60
-    return String.format("%02d:%02d", mins, secs)
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -114,7 +103,8 @@ fun VideoPlayerScreen(
     onDismissTranslationError: () -> Unit = {},
     initialSeekMs: Long = -1L,
     onStudyPack: () -> Unit = {},
-    onSnapFrameTutor: (Long, String) -> Unit = { _, _ -> }
+    onSnapFrameTutor: (Long, String) -> Unit = { _, _ -> },
+    onLoadTranscript: (suspend (Lesson) -> Pair<List<com.ilearn.app.tutor.SubtitleLine>, List<com.ilearn.app.tutor.SubtitleLine>>)? = null
 ) {
     val context = LocalContext.current
     val playbackSession = remember(lesson.id) { com.ilearn.app.player.LocalPlaybackSession(playerController, lesson) }
@@ -329,6 +319,15 @@ fun VideoPlayerScreen(
         }
     }
 
+    // Keep screen awake while lesson is playing or buffering
+    KeepScreenAwake(
+        enabled = shouldKeepScreenAwake(
+            isPlaying = isPlaying,
+            isBuffering = isBuffering,
+            hasError = playerError != null
+        )
+    )
+
     // Pause playback when app is backgrounded / screen locked
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -448,53 +447,16 @@ fun VideoPlayerScreen(
                             )
                         }
                 ) {
-                    // ExoPlayer Viewport
-                    AndroidView(
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                player = playerController.exoPlayer
-                                useController = false
-                                subtitleView?.apply {
-                                    visibility = android.view.View.VISIBLE
-                                    setFractionalTextSize(androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * subtitleSize.scale)
-                                    setBottomPaddingFraction(0.08f)
-                                    setStyle(
-                                        androidx.media3.ui.CaptionStyleCompat(
-                                            android.graphics.Color.WHITE,
-                                            android.graphics.Color.argb(180, 15, 23, 42),
-                                            android.graphics.Color.TRANSPARENT,
-                                            androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                                            android.graphics.Color.BLACK,
-                                            null
-                                        )
-                                    )
-                                }
-                                layoutParams = FrameLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT
-                                )
-                            }
-                        },
-                        update = { playerView ->
-                            if (playerView.player != playerController.exoPlayer) {
-                                playerView.player = playerController.exoPlayer
-                            }
-                            playerView.subtitleView?.setFractionalTextSize(
-                                androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * subtitleSize.scale
-                            )
-                        },
-                        modifier = Modifier.fillMaxSize()
+                    com.ilearn.app.ui.player.ExoPlayerViewport(
+                        exoPlayer = playerController.exoPlayer,
+                        subtitleMode = subtitleMode,
+                        dualSubtitles = dualSubtitles,
+                        subtitleSize = subtitleSize,
+                        useController = false,
+                        bottomPaddingFraction = 0.08f,
+                        dualHorizontalPaddingDp = 32,
+                        dualVerticalPaddingDp = 22
                     )
-
-                    if (subtitleMode == SubtitleMode.DUAL && dualSubtitles != null) {
-                        DualSubtitleOverlay(
-                            dual = dualSubtitles!!,
-                            subtitleSize = subtitleSize,
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(horizontal = 32.dp, vertical = 22.dp)
-                        )
-                    }
 
                     // Seek Ripple Indicators
                     seekRippleSide?.let { side ->
@@ -623,7 +585,7 @@ fun VideoPlayerScreen(
                                             .semantics { contentDescription = "النص التفاعلي للدرس" }
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Article,
+                                            imageVector = Icons.AutoMirrored.Filled.Article,
                                             contentDescription = null,
                                             tint = Color.White
                                         )
@@ -1022,52 +984,16 @@ fun VideoPlayerScreen(
                                 )
                             }
                     ) {
-                        AndroidView(
-                            factory = { ctx ->
-                                PlayerView(ctx).apply {
-                                    player = playerController.exoPlayer
-                                    useController = true
-                                    subtitleView?.apply {
-                                        visibility = android.view.View.VISIBLE
-                                        setFractionalTextSize(androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * subtitleSize.scale)
-                                        setBottomPaddingFraction(0.06f)
-                                        setStyle(
-                                            androidx.media3.ui.CaptionStyleCompat(
-                                                android.graphics.Color.WHITE,
-                                                android.graphics.Color.argb(180, 15, 23, 42),
-                                                android.graphics.Color.TRANSPARENT,
-                                                androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                                                android.graphics.Color.BLACK,
-                                                null
-                                            )
-                                        )
-                                    }
-                                    layoutParams = FrameLayout.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.MATCH_PARENT
-                                    )
-                                }
-                            },
-                            update = { playerView ->
-                                if (playerView.player != playerController.exoPlayer) {
-                                    playerView.player = playerController.exoPlayer
-                                }
-                                playerView.subtitleView?.setFractionalTextSize(
-                                    androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * subtitleSize.scale
-                                )
-                            },
-                            modifier = Modifier.fillMaxSize()
+                        com.ilearn.app.ui.player.ExoPlayerViewport(
+                            exoPlayer = playerController.exoPlayer,
+                            subtitleMode = subtitleMode,
+                            dualSubtitles = dualSubtitles,
+                            subtitleSize = subtitleSize,
+                            useController = true,
+                            bottomPaddingFraction = 0.06f,
+                            dualHorizontalPaddingDp = 16,
+                            dualVerticalPaddingDp = 12
                         )
-
-                        if (subtitleMode == SubtitleMode.DUAL && dualSubtitles != null) {
-                            DualSubtitleOverlay(
-                                dual = dualSubtitles!!,
-                                subtitleSize = subtitleSize,
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(horizontal = 16.dp, vertical = 12.dp)
-                            )
-                        }
 
                         if (playerError != null) {
                             Box(
@@ -1293,7 +1219,7 @@ fun VideoPlayerScreen(
                                                     .size(48.dp)
                                                     .semantics { contentDescription = "النص التفاعلي للدرس" }
                                             ) {
-                                                Icon(Icons.Default.Article, contentDescription = null, tint = Color.White)
+                                                Icon(Icons.AutoMirrored.Filled.Article, contentDescription = null, tint = Color.White)
                                             }
                                             Text(
                                                 text = "النص التفاعلي",
@@ -1453,135 +1379,34 @@ fun VideoPlayerScreen(
                 }
             }
 
-            // Audio Extraction & Dubbing Dialog
             if (showAudioDialog) {
-                AlertDialog(
-                    onDismissRequest = { showAudioDialog = false },
-                    title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.RecordVoiceOver, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("المسار الصوتي والدبلجة (Audio & AI)", fontWeight = FontWeight.Bold)
+                com.ilearn.app.ui.player.AudioDubbingDialog(
+                    lesson = lesson,
+                    audioTrackMode = audioTrackMode,
+                    onSelectMode = { mode ->
+                        playerController.setAudioTrackMode(mode)
+                        showAudioDialog = false
+                    },
+                    onOpenAttachSheet = {
+                        showAudioDialog = false
+                        showAttachAudioBottomSheet = true
+                    },
+                    onExtractAudio = {
+                        showAudioDialog = false
+                        handleExtractAudio()
+                    },
+                    onRemoveArabicAudio = {
+                        coroutineScope.launch {
+                            onRemoveArabicAudio(lesson)
+                            playerController.loadLesson(lesson.copy(audioArPath = null))
+                            showAudioDialog = false
+                            snackbarHostState.showSnackbar("تمت إزالة الدبلجة الصوتية والعودة للصوت الأصلي")
                         }
                     },
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                            if (lesson.hasArabicAudio) {
-                                Text("اختر المسار الصوتي لتشغيل الدرس:", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
-
-                                // Radio options
-                                AudioTrackMode.values().forEach { mode ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable {
-                                                playerController.setAudioTrackMode(mode)
-                                                showAudioDialog = false
-                                            }
-                                            .padding(vertical = 10.dp, horizontal = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        RadioButton(
-                                            selected = audioTrackMode == mode,
-                                            onClick = {
-                                                playerController.setAudioTrackMode(mode)
-                                                showAudioDialog = false
-                                            }
-                                        )
-                                        Spacer(modifier = Modifier.width(10.dp))
-                                        Text(mode.labelAr, style = MaterialTheme.typography.bodyMedium)
-                                    }
-                                }
-
-                                HorizontalDivider()
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            showAudioDialog = false
-                                            showAttachAudioBottomSheet = true
-                                        },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .heightIn(min = 44.dp),
-                                        shape = RoundedCornerShape(8.dp)
-                                    ) {
-                                        Text("استبدال الصوت", fontSize = 12.sp)
-                                    }
-
-                                    OutlinedButton(
-                                        onClick = {
-                                            coroutineScope.launch {
-                                                onRemoveArabicAudio(lesson)
-                                                playerController.loadLesson(lesson.copy(audioArPath = null))
-                                                showAudioDialog = false
-                                                snackbarHostState.showSnackbar("تمت إزالة الدبلجة الصوتية والعودة للصوت الأصلي")
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .heightIn(min = 44.dp),
-                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                                        shape = RoundedCornerShape(8.dp)
-                                    ) {
-                                        Text("حذف الدبلجة", fontSize = 12.sp)
-                                    }
-                                }
-                            } else {
-                                Text(
-                                    text = "يعمل هذا الدرس بالصوت الإنجليزي الأصلي. يمكنك الآن استخراج الصوت بضغطة زر وإرساله إلى Gemini أو منصات الذكاء الاصطناعي لدبلجته، ثم ربط ملف الصوت الناتج ليعمل متزامناً باللغة العربية!",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    lineHeight = 20.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-
-                                Spacer(modifier = Modifier.height(4.dp))
-
-                                Button(
-                                    onClick = {
-                                        showAudioDialog = false
-                                        handleExtractAudio()
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("استخراج الصوت ومشاركته (Gemini / AI)")
-                                }
-
-                                FilledTonalButton(
-                                    onClick = {
-                                        showAudioDialog = false
-                                        showAttachAudioBottomSheet = true
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("ربط ملف دبلجة عربي (.m4a / .mp3)")
-                                }
-                            }
-                        }
-                    },
-                    confirmButton = {
-                        TextButton(onClick = { showAudioDialog = false }) {
-                            Text("إغلاق")
-                        }
-                    }
+                    onDismiss = { showAudioDialog = false }
                 )
             }
 
-            // Pre-flight Audio Upload Bottom Sheet (Safe Selection with Cancel)
             if (showAttachAudioBottomSheet) {
                 FileUploadBottomSheet(
                     title = "ربط ملف الدبلجة الصوتية العربية",
@@ -1594,317 +1419,54 @@ fun VideoPlayerScreen(
                         showAttachAudioBottomSheet = false
                         attachAudioLauncher.launch(arrayOf("audio/*", "application/octet-stream"))
                     },
-                    onDismiss = {
-                        showAttachAudioBottomSheet = false
-                    }
+                    onDismiss = { showAttachAudioBottomSheet = false }
                 )
             }
 
-            // Extraction Loading Dialog
             if (isExtractingAudio) {
-                AlertDialog(
-                    onDismissRequest = {},
-                    confirmButton = {},
-                    title = { Text("جاري استخراج الصوت...", fontWeight = FontWeight.Bold) },
-                    text = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(16.dp)
-                        ) {
-                            CircularProgressIndicator(modifier = Modifier.size(36.dp))
-                            Spacer(modifier = Modifier.width(16.dp))
-                            Text("يتم فك وضغط المسار الصوتي بصيغة .m4a عالية النقاء...", fontSize = 13.sp)
-                        }
-                    }
-                )
+                com.ilearn.app.ui.player.AudioExtractionProgressDialog()
             }
 
-            // Notes Sheet / Dialog for Fullscreen
             if (showNotesDialog) {
-                AlertDialog(
-                    onDismissRequest = { showNotesDialog = false },
-                    title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.EditNote, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("ملاحظات الدرس", fontWeight = FontWeight.Bold)
-                        }
+                com.ilearn.app.ui.player.PlayerNotesDialog(
+                    currentPosition = currentPosition,
+                    notes = notes,
+                    onSeekToTimestamp = { ts ->
+                        playerController.seekTo(ts)
+                        showNotesDialog = false
                     },
-                    text = {
-                        Box(modifier = Modifier.sizeIn(maxHeight = 360.dp, maxWidth = 480.dp)) {
-                            StudyNotesSection(
-                                currentPosition = currentPosition,
-                                notes = notes,
-                                onSeekToTimestamp = { ts ->
-                                    playerController.seekTo(ts)
-                                    showNotesDialog = false
-                                },
-                                onAddNote = { text -> onAddNote(currentPosition, text) },
-                                onDeleteNote = onDeleteNote
-                            )
-                        }
-                    },
-                    confirmButton = {
-                        TextButton(onClick = { showNotesDialog = false }) {
-                            Text("إغلاق")
-                        }
-                    }
+                    onAddNote = { text -> onAddNote(currentPosition, text) },
+                    onDeleteNote = onDeleteNote,
+                    onDismiss = { showNotesDialog = false }
                 )
             }
 
-            // Subtitle Language & Font Size Settings Dialog
             if (showSubtitleDialog) {
-                AlertDialog(
-                    onDismissRequest = { showSubtitleDialog = false },
-                    title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Subtitles,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(24.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("إعدادات الترجمة والخط", fontWeight = FontWeight.Bold)
-                        }
+                com.ilearn.app.ui.player.SubtitleSettingsDialog(
+                    lesson = lesson,
+                    subtitleMode = subtitleMode,
+                    subtitleSize = subtitleSize,
+                    hasConfiguredAi = hasConfiguredAi,
+                    translationState = translationState,
+                    onSelectMode = { mode -> playerController.setSubtitleMode(mode) },
+                    onSelectSize = { size -> playerController.setSubtitleSize(size) },
+                    onTranslateToArabic = {
+                        onTranslateSubtitlesToArabic()
+                        showSubtitleDialog = false
                     },
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                            // Section 1: Subtitle Language
-                            Text(
-                                text = "لغة الترجمة المرافقة:",
-                                fontWeight = FontWeight.SemiBold,
-                                style = MaterialTheme.typography.titleSmall
-                            )
-
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                SubtitleMode.values().forEach { mode ->
-                                    Surface(
-                                        color = if (subtitleMode == mode) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f) else Color.Transparent,
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                playerController.setSubtitleMode(mode)
-                                            }
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            RadioButton(
-                                                selected = subtitleMode == mode,
-                                                onClick = {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    playerController.setSubtitleMode(mode)
-                                                }
-                                            )
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            Text(
-                                                text = mode.labelAr,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = if (subtitleMode == mode) FontWeight.Bold else FontWeight.Normal
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (hasConfiguredAi && !lesson.hasArabicSubtitles && lesson.hasEnglishSubtitles) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.secondaryContainer,
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text(
-                                            text = translationState?.stage
-                                                ?: "تتوفر ترجمة إنجليزية فقط — أنتج نسخة عربية بالذكاء الاصطناعي",
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (translationState != null) {
-                                            IconButton(
-                                                onClick = onCancelTranslation,
-                                                modifier = Modifier.size(44.dp).semantics { contentDescription = "إلغاء الترجمة العربية" }
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    CircularProgressIndicator(
-                                                        progress = { translationState.progress.coerceIn(0f, 1f) },
-                                                        strokeWidth = 2.5.dp,
-                                                        modifier = Modifier.size(28.dp)
-                                                    )
-                                                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(14.dp))
-                                                }
-                                            }
-                                        } else {
-                                            FilledTonalIconButton(
-                                                onClick = {
-                                                    onTranslateSubtitlesToArabic()
-                                                    showSubtitleDialog = false
-                                                },
-                                                modifier = Modifier.size(44.dp).semantics { contentDescription = "ترجمة الإنجليزية للعربية بالذكاء الاصطناعي" }
-                                            ) {
-                                                Icon(Icons.Default.Translate, contentDescription = null)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                            // Section 2: Subtitle Font Size Controls
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Default.FormatSize,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.secondary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "حجم خط الترجمة:",
-                                        fontWeight = FontWeight.SemiBold,
-                                        style = MaterialTheme.typography.titleSmall
-                                    )
-                                }
-
-                                Text(
-                                    text = subtitleSize.labelAr,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp
-                                )
-                            }
-
-                            // 4 Size Segmented Chips
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                SubtitleSize.values().forEach { size ->
-                                    FilterChip(
-                                        selected = subtitleSize == size,
-                                        onClick = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            playerController.setSubtitleSize(size)
-                                        },
-                                        label = {
-                                            Text(
-                                                text = size.labelAr,
-                                                fontSize = 11.sp,
-                                                maxLines = 1,
-                                                textAlign = TextAlign.Center,
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-                                        },
-                                        shape = RoundedCornerShape(8.dp),
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                            }
-
-                            // Live Subtitle Preview Box
-                            Surface(
-                                color = Color(0xFF0F172A),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(10.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Text(
-                                        text = "معاينة حجم الخط الفعلي:",
-                                        fontSize = 11.sp,
-                                        color = Color(0xFF94A3B8),
-                                        modifier = Modifier.padding(bottom = 6.dp)
-                                    )
-                                    Surface(
-                                        color = Color.Black.copy(alpha = 0.75f),
-                                        shape = RoundedCornerShape(6.dp)
-                                    ) {
-                                        Text(
-                                            text = if (subtitleMode == SubtitleMode.ENGLISH) {
-                                                "This is a preview of the subtitles font."
-                                            } else {
-                                                "هكذا سيظهر حجم خط الترجمة أثناء دراسة الدرس."
-                                            },
-                                            color = Color.White,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = subtitleSize.previewSp.sp,
-                                            textAlign = TextAlign.Center,
-                                            lineHeight = (subtitleSize.previewSp + 6).sp,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    confirmButton = {
-                        Button(
-                            onClick = { showSubtitleDialog = false },
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text("تم", fontWeight = FontWeight.Bold)
-                        }
-                    }
+                    onCancelTranslation = onCancelTranslation,
+                    onDismiss = { showSubtitleDialog = false }
                 )
             }
 
-            // Playback Speed Selection Dialog
             if (showSpeedDialog) {
-                val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
-                AlertDialog(
-                    onDismissRequest = { showSpeedDialog = false },
-                    title = { Text("سرعة تشغيل الفيديو") },
-                    text = {
-                        Column {
-                            speeds.forEach { spd ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            playerController.setPlaybackSpeed(spd)
-                                            showSpeedDialog = false
-                                        }
-                                        .padding(vertical = 10.dp, horizontal = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    RadioButton(
-                                        selected = playbackSpeed == spd,
-                                        onClick = {
-                                            playerController.setPlaybackSpeed(spd)
-                                            showSpeedDialog = false
-                                        }
-                                    )
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Text(
-                                        text = if (spd == 1.0f) "1.0x (السرعة الطبيعية)" else "${spd}x",
-                                        style = MaterialTheme.typography.bodyLarge
-                                    )
-                                }
-                            }
-                        }
+                com.ilearn.app.ui.player.PlaybackSpeedDialog(
+                    playbackSpeed = playbackSpeed,
+                    onSelectSpeed = { spd ->
+                        playerController.setPlaybackSpeed(spd)
+                        showSpeedDialog = false
                     },
-                    confirmButton = {
-                        TextButton(onClick = { showSpeedDialog = false }) {
-                            Text("إغلاق")
-                        }
-                    }
+                    onDismiss = { showSpeedDialog = false }
                 )
             }
 
@@ -1922,238 +1484,8 @@ fun VideoPlayerScreen(
                         showTranscriptSheet = false
                         playerController.seekTo(it)
                     },
-                    onDismiss = { showTranscriptSheet = false }
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun DualSubtitleOverlay(
-    dual: Pair<String?, String?>,
-    subtitleSize: SubtitleSize,
-    modifier: Modifier = Modifier
-) {
-    val ar = dual.first?.takeIf { it.isNotBlank() }
-    val en = dual.second?.takeIf { it.isNotBlank() }
-    if (ar == null && en == null) return
-
-    Surface(
-        color = Color(0xDE0F172A),
-        shape = RoundedCornerShape(10.dp),
-        modifier = modifier.widthIn(max = 540.dp)
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp)
-        ) {
-            if (ar != null) {
-                Text(
-                    text = ar,
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = (14f * subtitleSize.scale).sp,
-                    lineHeight = (19f * subtitleSize.scale).sp,
-                    textAlign = TextAlign.Center
-                )
-            }
-            if (en != null) {
-                Text(
-                    text = en,
-                    color = Color(0xFF7DD3FC),
-                    fontWeight = FontWeight.Medium,
-                    fontSize = (12.5f * subtitleSize.scale).sp,
-                    lineHeight = (17f * subtitleSize.scale).sp,
-                    textAlign = TextAlign.Center
-                )
-            }
-        }
-    }
-}
-
-@Composable
-fun StudyNotesSection(
-    currentPosition: Long,
-    notes: List<LessonNote>,
-    onSeekToTimestamp: (Long) -> Unit,
-    onAddNote: (String) -> Unit,
-    onDeleteNote: (String) -> Unit
-) {
-    var noteInput by remember { mutableStateOf("") }
-    val haptic = LocalHapticFeedback.current
-    val maxChars = 300
-
-    Card(
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.EditNote,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "ملاحظات الدرس (${notes.size})",
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                }
-
-                Surface(
-                    color = Color(0xFF38BDF8).copy(alpha = 0.18f),
-                    shape = RoundedCornerShape(6.dp)
-                ) {
-                    Text(
-                        text = formatTimeMs(currentPosition),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFF38BDF8),
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // Add Note Input Box with character count and validation
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Top
-            ) {
-                OutlinedTextField(
-                    value = noteInput,
-                    onValueChange = {
-                        if (it.length <= maxChars) {
-                            noteInput = it
-                        }
-                    },
-                    placeholder = { Text("أضف ملاحظة عند ${formatTimeMs(currentPosition)}...", fontSize = 13.sp) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                    singleLine = true,
-                    supportingText = {
-                        Text(
-                            text = "${noteInput.length} / $maxChars",
-                            fontSize = 11.sp,
-                            color = if (noteInput.length >= maxChars) MaterialTheme.colorScheme.error else Color(0xFF94A3B8)
-                        )
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = Color(0xFF334155)
-                    )
-                )
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                IconButton(
-                    onClick = {
-                        if (noteInput.isNotBlank()) {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onAddNote(noteInput.trim())
-                            noteInput = ""
-                        }
-                    },
-                    enabled = noteInput.isNotBlank(),
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            if (noteInput.isNotBlank()) MaterialTheme.colorScheme.primary
-                            else Color(0xFF334155)
-                        )
-                        .semantics { contentDescription = "حفظ الملاحظة" }
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.NoteAdd,
-                        contentDescription = null,
-                        tint = if (noteInput.isNotBlank()) Color.White else Color(0xFF94A3B8)
-                    )
-                }
-            }
-
-            // Existing Notes List or Contextual Empty State
-            if (notes.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(12.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    notes.forEach { note ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Color(0xFF1E293B))
-                                .padding(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            // Clickable Timestamp Badge
-                            Surface(
-                                color = Color(0xFF38BDF8).copy(alpha = 0.2f),
-                                shape = RoundedCornerShape(6.dp),
-                                modifier = Modifier
-                                    .clickable { onSeekToTimestamp(note.timestampMs) }
-                                    .semantics {
-                                        contentDescription = "الانتقال إلى التوقيت ${formatTimeMs(note.timestampMs)}"
-                                    }
-                            ) {
-                                Text(
-                                    text = formatTimeMs(note.timestampMs),
-                                    color = Color(0xFF38BDF8),
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.width(10.dp))
-
-                            Text(
-                                text = note.noteText,
-                                color = Color.White,
-                                fontSize = 13.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-
-                            IconButton(
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onDeleteNote(note.id)
-                                },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .semantics { contentDescription = "حذف الملاحظة" }
-                            ) {
-                                Icon(
-                                    Icons.Default.DeleteOutline,
-                                    contentDescription = null,
-                                    tint = Color(0xFF94A3B8),
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            } else {
-                Spacer(modifier = Modifier.height(8.dp))
-                ContextualEmptyState(
-                    icon = Icons.Default.EditNote,
-                    iconTint = MaterialTheme.colorScheme.primary,
-                    title = "لا توجد ملاحظات لهذا الدرس بعد",
-                    description = "دوّن أهم الأفكار والمعادلات الرياضية أثناء المشاهدة للرجوع إليها فوراً بنقرة واحدة."
+                    onDismiss = { showTranscriptSheet = false },
+                    onLoadTranscript = onLoadTranscript
                 )
             }
         }

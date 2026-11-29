@@ -136,14 +136,15 @@ class YouTubePlaybackSession(private val context: Context, private val lesson: L
               });
             }
             function appState(){
-              var dur=0, pos=0, vid='', playing=false;
+              var dur=0, pos=0, vid='', st=-1;
               if(ready&&player){
                 if(typeof player.getDuration==='function') dur=player.getDuration()||0;
                 if(typeof player.getCurrentTime==='function') pos=player.getCurrentTime()||0;
                 if(typeof player.getVideoData==='function'){ var d=player.getVideoData(); vid=(d&&d.video_id)?d.video_id:''; }
-                if(typeof player.getPlayerState==='function') playing=(player.getPlayerState()===1);
+                if(typeof player.getPlayerState==='function') st=player.getPlayerState();
               }
-              return JSON.stringify({ready:ready,error:failure,position:pos,duration:dur,video:vid,playing:ready&&playing});
+              var playing=(st===1), buffering=(st===3);
+              return JSON.stringify({ready:ready,error:failure,position:pos,duration:dur,video:vid,playing:ready&&playing,buffering:ready&&buffering});
             }
             </script><script src="https://www.youtube.com/iframe_api" onerror="failure=1"></script></body></html>
             """.trimIndent(),
@@ -169,7 +170,7 @@ class YouTubePlaybackSession(private val context: Context, private val lesson: L
 
     override fun pause() {
         js("if(ready&&player)player.pauseVideo();")
-        mutable.value = mutable.value.copy(playing = false)
+        mutable.value = mutable.value.copy(playing = false, buffering = false)
     }
 
     private fun toGlobalSeekMs(relativePositionMs: Long): Long {
@@ -231,7 +232,8 @@ class YouTubePlaybackSession(private val context: Context, private val lesson: L
                     playing = json.optBoolean("playing") && !reachedClipEnd && code == 0 && matchesLesson,
                     positionMs = relPosMs,
                     durationMs = effectiveDurationMs,
-                    error = if (code == 0) null else formatPlayerError(code)
+                    error = if (code == 0) null else formatPlayerError(code),
+                    buffering = json.optBoolean("buffering") && !reachedClipEnd && code == 0 && matchesLesson
                 )
             }
         }
